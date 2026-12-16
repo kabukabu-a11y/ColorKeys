@@ -7,6 +7,7 @@ import android.os.SystemClock;
 import android.view.Surface;
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileDescriptor;
 import java.io.FileInputStream;
 import java.io.InputStreamReader;
 import java.lang.reflect.Method;
@@ -81,6 +82,24 @@ public class KeyService extends IKeyService.Stub {
     private String origGestureTarget = null;
     private String origCameraGestureDisabled = null;
 
+    // Camera-control (Quick Button) original-action suppression.
+    // There is no known settings key that disables the stock Quick
+    // Button behaviour (double-press launches camera, press = shutter,
+    // swipe = zoom; the only documented off switch is inside the
+    // camera app's own settings). So when a camera_* trigger is
+    // assigned, we EVIOCGRAB the input device that carries the button
+    // code: the kernel then delivers its events only to us and the
+    // system/camera app never sees them. Only done when that device
+    // does not also carry power/volume/snap/touch, otherwise grabbing
+    // would break those keys and we log why we skipped it.
+    private static final int EVIOCGRAB = 0x40044590;
+    private final Map<String, FileDescriptor> cameraDeviceFds =
+            new ConcurrentHashMap<>();
+    private final Map<String, Set<Integer>> deviceKeyCodes =
+            new ConcurrentHashMap<>();
+    private volatile String cameraGrabState = "未判定";
+    private volatile boolean cameraGrabbed = false;
+
     private final ScheduledExecutorService timer =
             Executors.newSingleThreadScheduledExecutor(r -> {
                 Thread t = new Thread(r, "ck-timer");
@@ -142,6 +161,7 @@ public class KeyService extends IKeyService.Stub {
             }
             if (o.has("actions")) actions = o.getJSONObject("actions");
             syncPowerDoubleGesture();
+            syncCameraGrab();
             log("configure snap=" + codeSnap + " camera=" + codeCamera
                     + " navHold=" + navHoldMs + "ms excluded=" + excludedPkgs.size());
         } catch (Exception e) {
@@ -168,7 +188,14 @@ public class KeyService extends IKeyService.Stub {
           .append(powerGestureAppliedFor == null
                   ? "not suppressed"
                   : "suppressed for action=" + powerGestureAppliedFor)
+          .append(" enabled=")
+          .append(getSecure("double_tap_power_button_gesture_enabled"))
+          .append(" target=")
+          .append(getSecure("double_tap_power_button_gesture"))
           .append('\n');
+        sb.append("camera button grab: ").append(cameraGrabState).append('\n');
+        sb.append("--- related settings keys ---\n")
+          .append(relatedSettingsKeys()).append('\n');
         sb.append("--- recent ---\n");
         synchronized (diag) {
             for (String s : diag) sb.append(s).append('\n');
@@ -238,12 +265,35 @@ public class KeyService extends IKeyService.Stub {
     }
 
     @Override public void destroy() {
+        for (FileDescriptor fd : cameraDeviceFds.values()) {
+            ioctlGrab(fd, 0);
+        }
+        cameraGrabbed = false;
         restorePowerDoubleGesture();
         alive = false;
         timer.shutdownNow();
         dispatcher.shutdownNow();
         log("service destroy");
         System.exit(0);
+    }
+
+    /** Dump settings keys that might govern the stock Quick Button /
+     *  double-press-power behaviour, so an unknown ColorOS key can be
+     *  identified from a diagnostics paste instead of guessed. */
+    private String relatedSettingsKeys() {
+        StringBuilder sb = new StringBuilder();
+        for (String ns : new String[]{"secure", "system", "global"}) {
+            String out = shell("settings list " + ns
+                    + " | grep -iE 'quick|snap|double_tap_power|wallet"
+                    + "|power.*gesture|gesture.*power|camera.*button"
+                    + "|button.*camera|double.*power|power.*double'"
+                    + " | head -n 40");
+            if (out != null && !out.trim().isEmpty()) {
+                sb.append('[').append(ns).append("]\n")
+                  .append(out.trim()).append('\n');
+            }
+        }
+        return sb.length() == 0 ? "(none)" : sb.toString().trim();
     }
 
     // ---------- diagnostics ----------
@@ -260,9 +310,16 @@ public class KeyService extends IKeyService.Stub {
 
     private void scanLoop() {
         boolean first = true;
+        int tick = 0;
         while (alive) {
             int started = scanDevices();
             if (first) { log("readers=" + started); first = false; }
+            // ~30s watchdog: ColorOS sometimes rewrites gesture
+            // settings back; re-apply suppression if it drifted.
+            if (++tick % 10 == 0) {
+                try { syncPowerDoubleGesture(); } catch (Exception ignored) {}
+                try { syncCameraGrab(); } catch (Exception ignored) {}
+            }
             try { Thread.sleep(3000); } catch (InterruptedException e) { return; }
         }
     }
@@ -295,15 +352,32 @@ public class KeyService extends IKeyService.Stub {
 
     private int[] queryAbsMax(String path) {
         int maxX = 0, maxY = 0;
+        Set<Integer> keys = new HashSet<>();
         Process p = null;
         try {
             p = new ProcessBuilder("getevent", "-lp", path).redirectErrorStream(true).start();
             try (BufferedReader r = new BufferedReader(
                     new InputStreamReader(p.getInputStream()))) {
                 String line;
+                boolean inKeys = false;
                 while ((line = r.readLine()) != null) {
                     if (line.contains("ABS_MT_POSITION_X")) maxX = parseMax(line);
                     else if (line.contains("ABS_MT_POSITION_Y")) maxY = parseMax(line);
+                    if (line.contains("KEY (0001):")) {
+                        inKeys = true;
+                        parseKeyTokens(line.substring(
+                                line.indexOf(':') + 1), keys);
+                    } else if (inKeys) {
+                        String t = line.trim();
+                        // Continuation lines are bare code tokens;
+                        // a new event-type header ends the KEY list.
+                        if (t.contains("(") || t.startsWith("input props")
+                                || t.startsWith("ABS") || t.isEmpty()) {
+                            inKeys = false;
+                        } else {
+                            parseKeyTokens(t, keys);
+                        }
+                    }
                 }
             }
             p.waitFor(3, TimeUnit.SECONDS);
@@ -312,7 +386,29 @@ public class KeyService extends IKeyService.Stub {
         } finally {
             if (p != null) p.destroy();
         }
+        deviceKeyCodes.put(path, keys);
         return new int[]{maxX, maxY};
+    }
+
+    private void parseKeyTokens(String text, Set<Integer> out) {
+        for (String tok : text.trim().split("\\s+")) {
+            if (tok.isEmpty()) continue;
+            switch (tok) {
+                case "KEY_POWER": out.add(KEY_POWER); break;
+                case "KEY_VOLUMEUP": out.add(KEY_VOLUMEUP); break;
+                case "KEY_VOLUMEDOWN": out.add(KEY_VOLUMEDOWN); break;
+                case "KEY_HOME": out.add(102); break;
+                case "KEY_BACK": out.add(158); break;
+                case "KEY_MENU": out.add(139); break;
+                case "KEY_CAMERA": out.add(212); break;
+                default:
+                    if (tok.matches("[0-9a-fA-F]{4}")) {
+                        try { out.add(Integer.parseInt(tok, 16)); }
+                        catch (Exception ignored) {}
+                    }
+                    break;
+            }
+        }
     }
 
     private int parseMax(String line) {
@@ -335,10 +431,17 @@ public class KeyService extends IKeyService.Stub {
             byte[] buf = new byte[24 * 64];
             try (FileInputStream in = new FileInputStream(path)) {
                 opened = true;
+                Set<Integer> kc = deviceKeyCodes.get(path);
+                if (kc != null && kc.contains(codeCamera)) {
+                    cameraDeviceFds.put(path, in.getFD());
+                    syncCameraGrab();
+                }
                 openedAt = SystemClock.elapsedRealtime();
                 openFailLogged.remove(path);
-                deviceLines.put(path, touch != null
-                        ? path + " touch maxX=" + maxX + " maxY=" + maxY : path);
+                Set<Integer> kc2 = deviceKeyCodes.get(path);
+                deviceLines.put(path, (touch != null
+                        ? path + " touch maxX=" + maxX + " maxY=" + maxY : path)
+                        + (kc2 == null || kc2.isEmpty() ? "" : " keys=" + kc2));
                 updateDevicesInfo();
                 log("reading " + path + (touch != null ? " (touch)" : ""));
                 while (alive) {
@@ -362,6 +465,7 @@ public class KeyService extends IKeyService.Stub {
             long now = SystemClock.elapsedRealtime();
             long delay = !opened ? 60000 : (now - openedAt > 10000 ? 1000 : 30000);
             retryAfter.put(path, now + delay);
+            cameraDeviceFds.remove(path);
             deviceLines.remove(path);
             updateDevicesInfo();
             activeReaders.remove(path);
@@ -496,6 +600,69 @@ public class KeyService extends IKeyService.Stub {
         }
     }
 
+    // ---------- camera-button exclusive grab ----------
+
+    private boolean cameraTriggerAssigned() {
+        return assigned("camera_single") || assigned("camera_double")
+                || assigned("camera_long");
+    }
+
+    private synchronized void syncCameraGrab() {
+        boolean want = cameraTriggerAssigned();
+        if (cameraDeviceFds.isEmpty()) {
+            if (want) cameraGrabState = "対象デバイス未検出（code="
+                    + codeCamera + "）";
+            return;
+        }
+        for (Map.Entry<String, FileDescriptor> e : cameraDeviceFds.entrySet()) {
+            String path = e.getKey();
+            Set<Integer> kc = deviceKeyCodes.get(path);
+            if (kc == null || !kc.contains(codeCamera)) continue;
+            boolean shared = kc.contains(KEY_POWER)
+                    || kc.contains(KEY_VOLUMEUP) || kc.contains(KEY_VOLUMEDOWN)
+                    || kc.contains(codeSnap) || kc.contains(102)
+                    || kc.contains(158) || kc.contains(139);
+            if (shared) {
+                cameraGrabState = "不可: " + path
+                        + " は電源/音量等と共用 keys=" + kc
+                        + "（カメラアプリの設定でクイックボタンをOFFにして）";
+                continue;
+            }
+            if (want == cameraGrabbed) {
+                cameraGrabState = (want ? "排他取得中 " : "未取得 ") + path
+                        + " keys=" + kc;
+                continue;
+            }
+            String err = ioctlGrab(e.getValue(), want ? 1 : 0);
+            if (err == null) {
+                cameraGrabbed = want;
+                cameraGrabState = (want ? "排他取得中 " : "解放済み ")
+                        + path + " keys=" + kc;
+                log("camera button " + (want ? "grabbed " : "released ")
+                        + path);
+            } else {
+                cameraGrabState = "失敗 " + path + ": " + err;
+                log("camera grab failed " + path + ": " + err);
+            }
+        }
+    }
+
+    /** EVIOCGRAB via libcore hidden API (shell uid can reflect it,
+     *  same route as ServiceManager above). Returns null on success. */
+    private String ioctlGrab(FileDescriptor fd, int on) {
+        try {
+            Class<?> libcore = Class.forName("libcore.io.Libcore");
+            Object os = libcore.getField("os").get(null);
+            Method m = os.getClass().getMethod("ioctlInt",
+                    FileDescriptor.class, int.class, int.class);
+            m.invoke(os, fd, EVIOCGRAB, on);
+            return null;
+        } catch (Exception e) {
+            Throwable c = e.getCause() != null ? e.getCause() : e;
+            return String.valueOf(c);
+        }
+    }
+
     // ---------- hardware keys ----------
 
     private static final class KeyState {
@@ -504,6 +671,7 @@ public class KeyService extends IKeyService.Stub {
         boolean longFired = false;
         boolean singlePending = false;
         boolean secondPress = false;
+        boolean doubleFired = false;
         int token = 0;
     }
 
@@ -555,17 +723,30 @@ public class KeyService extends IKeyService.Stub {
             st = keyStates.computeIfAbsent(code, k -> new KeyState());
         }
         if (value == 1) {
+            boolean firePowerDoubleNow = false;
             synchronized (st) {
                 st.downAt = now;
                 st.longFired = false;
+                st.doubleFired = false;
                 if (st.singlePending && now - st.lastUpAt <= doubleMs) {
                     st.singlePending = false;
                     st.token++;
                     st.secondPress = true;
+                    // Power double-press races the system wallet/camera
+                    // gesture, which fires on the second press itself.
+                    // Firing on DOWN (not UP) plus handling the camera
+                    // launch in this shell process is what keeps the
+                    // wallet from flashing in front first.
+                    if ("power".equals(prefix)
+                            && assigned("power_double")) {
+                        st.doubleFired = true;
+                        firePowerDoubleNow = true;
+                    }
                 } else {
                     st.secondPress = false;
                 }
             }
+            if (firePowerDoubleNow) fireTrigger("power_double");
             final long myDown = now;
             timer.schedule(() -> {
                 boolean firstTapToo;
@@ -573,7 +754,7 @@ public class KeyService extends IKeyService.Stub {
                     if (st.downAt != myDown || st.longFired) return;
                     if (!assigned(prefix + "_long")) return;
                     st.longFired = true;
-                    firstTapToo = st.secondPress;
+                    firstTapToo = st.secondPress && !st.doubleFired;
                     st.secondPress = false;
                 }
                 if (firstTapToo && assigned(prefix + "_single")) {
@@ -586,8 +767,10 @@ public class KeyService extends IKeyService.Stub {
             synchronized (st) {
                 if (st.downAt == 0) return;
                 boolean wasLong = st.longFired;
+                boolean wasDouble = st.doubleFired;
+                st.doubleFired = false;
                 st.downAt = 0;
-                if (wasLong) return;
+                if (wasLong || wasDouble) return;
                 if (st.secondPress) {
                     st.secondPress = false;
                     if (assigned(prefix + "_double")) fire = prefix + "_double";
@@ -681,7 +864,19 @@ public class KeyService extends IKeyService.Stub {
             restorePowerDoubleGestureLocked();
             return;
         }
-        if (action.equals(powerGestureAppliedFor)) return;
+        if (action.equals(powerGestureAppliedFor)) {
+            // Re-apply if ColorOS rewrote the values back.
+            if (!"0".equals(getSecure(
+                    "double_tap_power_button_gesture_enabled"))) {
+                putSecure("double_tap_power_button_gesture_enabled", "0");
+                putSecure("camera_double_tap_power_gesture_disabled", "1");
+                if ("camera".equals(action)) {
+                    putSecure("double_tap_power_button_gesture", "0");
+                }
+                log("power_double system gesture re-suppressed (drift)");
+            }
+            return;
+        }
         if (powerGestureAppliedFor == null) {
             origGestureEnabled = getSecure("double_tap_power_button_gesture_enabled");
             origGestureTarget = getSecure("double_tap_power_button_gesture");
@@ -780,6 +975,19 @@ public class KeyService extends IKeyService.Stub {
         boolean handled = false;
         if ("cts".equals(action)) handled = fireCts();
         else if ("gemini".equals(action)) handled = fireGemini();
+        else if ("camera".equals(action)) {
+            // Launch from here instead of round-tripping to the app:
+            // every hop is time the system wallet gesture can win.
+            shell("am start -a android.media.action.STILL_IMAGE_CAMERA"
+                    + " || input keyevent 27");
+            handled = true;
+            if ("power_double".equals(triggerId)) {
+                for (long d : new long[]{120, 300, 600, 1000}) {
+                    timer.schedule(this::guardWallet, d,
+                            TimeUnit.MILLISECONDS);
+                }
+            }
+        }
         IActionCallback cb = callback;
         if (cb != null) {
             try {
@@ -789,6 +997,20 @@ public class KeyService extends IKeyService.Stub {
             }
         } else if (!handled) {
             log("no app callback; action dropped: " + triggerId);
+        }
+    }
+
+    private void guardWallet() {
+        String fg = foregroundPackage();
+        String lower = fg.toLowerCase(Locale.US);
+        if (lower.contains("wallet")
+                || "com.google.android.apps.nbu.paisa.user".equals(lower)) {
+            log("wallet raced to foreground (" + fg
+                    + "); force-stop + camera to front");
+            if (fg.matches("[A-Za-z0-9._]+")) {
+                shell("am force-stop " + fg);
+            }
+            shell("am start -a android.media.action.STILL_IMAGE_CAMERA");
         }
     }
 

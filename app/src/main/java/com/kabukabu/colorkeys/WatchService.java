@@ -626,8 +626,9 @@ public class WatchService extends Service {
                     // The system double-press gesture is suppressed in
                     // KeyService, but if a wallet still races to the
                     // foreground, pull the camera back in front of it.
-                    handler.postDelayed(this::guardWalletForeground, 700);
-                    handler.postDelayed(this::guardWalletForeground, 1500);
+                    handler.postDelayed(this::guardWalletForeground, 150);
+                    handler.postDelayed(this::guardWalletForeground, 400);
+                    handler.postDelayed(this::guardWalletForeground, 900);
                 }
                 break;
             }
@@ -725,6 +726,9 @@ public class WatchService extends Service {
                 String lower = pkg.toLowerCase(java.util.Locale.US);
                 if (lower.contains("wallet")
                         || "com.google.android.apps.nbu.paisa.user".equals(lower)) {
+                    if (pkg.matches("[A-Za-z0-9._]+")) {
+                        s.shell("am force-stop " + pkg);
+                    }
                     s.shell("am start -a "
                             + MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA);
                 }

@@ -818,6 +818,15 @@ public class MainActivity extends Activity {
         setup.addView(tonalButton("電池最適化を無効にする", this::requestBatteryExemption));
         setup.addView(tonalButton("自動起動の設定を開く（ColorOS）",
                 this::openAutoStartSettings));
+        setup.addView(tonalButton("カメラアプリを開く（クイックボタン設定用）",
+                this::openCameraApp));
+        setup.addView(label(
+                "カメラコントロールの元動作（2回押しでカメラ起動・シャッター・"
+                + "スワイプズーム）は、割り当て中はColorKeysが入力を排他取得して"
+                + "止めるよ。診断タブの「camera button grab」が不可／失敗のときは、"
+                + "カメラアプリの設定でクイックボタンをOFFにしてね。"
+                + "排他取得中はカメラアプリ側のシャッター／ズームも効かなくなるよ。",
+                12.5f, true));
         setup.addView(label(
                 "コントロールセンター（クイック設定）に「ColorKeys」タイルを追加すると、"
                 + "通知シェードからワンタップでON/OFFできるよ。", 12.5f, true));
@@ -1619,6 +1628,18 @@ public class MainActivity extends Activity {
                 })
                 .setNegativeButton("キャンセル", null)
                 .show();
+    }
+
+    private void openCameraApp() {
+        try {
+            Intent i = new Intent(
+                    android.provider.MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+            toast("カメラの設定でクイックボタンをOFFにできるよ");
+        } catch (Exception e) {
+            toast("カメラを開けなかった");
+        }
     }
 
     // ---- ColorOS autostart guidance ----
