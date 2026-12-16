@@ -15,7 +15,13 @@ for aar in deps/*.aar; do
   mkdir -p "$OUT/deps/$name"
   (cd "$OUT/deps/$name" && unzip -oq "../../../$aar" classes.jar)
 done
-DEPS_CP="$OUT/deps/shizuku-api/classes.jar:$OUT/deps/shizuku-provider/classes.jar:$OUT/deps/liquidglass/classes.jar"
+# NOTE: shizuku api/provider alone are NOT enough. Gradle would pull their
+# transitive deps dev.rikka.shizuku:aidl (moe.shizuku.server.* interfaces)
+# and :shared (ShizukuApiConstants); this manual build must list all four.
+# Without aidl the app crashes at startup as soon as the Shizuku manager
+# delivers the binder (Shizuku.onBinderReceived -> IShizukuService$Stub
+# -> NoClassDefFoundError). All four are 13.1.5 from Maven Central.
+DEPS_CP="$OUT/deps/shizuku-api/classes.jar:$OUT/deps/shizuku-provider/classes.jar:$OUT/deps/shizuku-aidl/classes.jar:$OUT/deps/shizuku-shared/classes.jar:$OUT/deps/liquidglass/classes.jar"
 
 # AIDL
 "$BT/aidl" -Iapp/src/main/aidl -o"$OUT/gen" \
@@ -28,7 +34,7 @@ DEPS_CP="$OUT/deps/shizuku-api/classes.jar:$OUT/deps/shizuku-provider/classes.ja
 "$BT/aapt2" link -I "$ANDROID_JAR" \
   --manifest app/src/main/AndroidManifest.xml \
   --java "$OUT/gen" \
-  --version-code 6 --version-name 0.3.1 \
+  --version-code 7 --version-name 0.3.2 \
   -o "$OUT/unsigned.apk" "$OUT/res.zip"
 
 # Regression guard: AAR manifests are NOT merged by this manual build.
@@ -70,7 +76,24 @@ javac -g:none -source 8 -target 8 -encoding UTF-8 \
   "$OUT/app-classes.jar" \
   "$OUT/deps/shizuku-api/classes.jar" \
   "$OUT/deps/shizuku-provider/classes.jar" \
+  "$OUT/deps/shizuku-aidl/classes.jar" \
+  "$OUT/deps/shizuku-shared/classes.jar" \
   "$OUT/deps/liquidglass/classes.jar"
+
+# Regression guard: every non-framework class referenced by the dex must
+# actually be defined in it. This is what bit v0.3.1: the dex referenced
+# moe.shizuku.server.IShizukuService etc. but defined none of them, so the
+# app died with NoClassDefFoundError the moment the binder arrived.
+DEFINED=$("$BT/dexdump" "$OUT/dex/classes.dex" 2>/dev/null \
+  | awk -F"'" '/Class descriptor/{print $2}' | sort -u)
+REFS=$(strings "$OUT/dex/classes.dex" | grep -oE 'L[a-zA-Z0-9_/$]+;' | sort -u)
+MISSING=$(comm -23 <(echo "$REFS") <(echo "$DEFINED") \
+  | grep -vE '^L(android|java|javax|kotlin|dalvik|sun|jdk|org/xml|org/json|org/w3c|com/android)' || true)
+if [ -n "$MISSING" ]; then
+  echo "ERROR: classes referenced but not defined in dex:" >&2
+  echo "$MISSING" >&2
+  exit 1
+fi
 
 # package
 cp "$OUT/unsigned.apk" "$OUT/app.apk"
@@ -94,6 +117,6 @@ fi
 mkdir -p "$HOME/workspace/your_files"
 "$BT/apksigner" sign --ks "$KS" --ks-key-alias colorkeys \
   --ks-pass "pass:$KS_PASS" --key-pass "pass:$KS_PASS" \
-  --out "$HOME/workspace/your_files/ColorKeys-0.3.1.apk" "$OUT/aligned.apk"
-"$BT/apksigner" verify --print-certs "$HOME/workspace/your_files/ColorKeys-0.3.1.apk" | head -3
-ls -la "$HOME/workspace/your_files/ColorKeys-0.3.1.apk"
+  --out "$HOME/workspace/your_files/ColorKeys-0.3.2.apk" "$OUT/aligned.apk"
+"$BT/apksigner" verify --print-certs "$HOME/workspace/your_files/ColorKeys-0.3.2.apk" | head -3
+ls -la "$HOME/workspace/your_files/ColorKeys-0.3.2.apk"
