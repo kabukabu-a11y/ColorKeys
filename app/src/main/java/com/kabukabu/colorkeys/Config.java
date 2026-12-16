@@ -24,9 +24,12 @@ final class Config {
     static int codeCamera(Context c) {
         SharedPreferences p = prefs(c);
         int v = p.getInt("codeCamera", DEFAULT_CODE_CAMERA);
-        if (v == 212) {
-            // 212 was an unverified placeholder shipped up to v0.3.2;
-            // migrate stored copies to the real code.
+        if (v == 212 || v == 720 || v == 725 || v == 726 || v == 727) {
+            // 212 was an unverified placeholder shipped up to v0.3.2.
+            // 720/725/726/727 are the camera control's touch / light-touch
+            // / slide codes, which learning could record before the press
+            // code (they fire the trigger on a mere touch or swipe).
+            // Migrate stored copies to the real press code.
             v = DEFAULT_CODE_CAMERA;
             p.edit().putInt("codeCamera", v).apply();
         }

@@ -155,7 +155,11 @@ public class WatchService extends Service {
         service = null;
         bindPending = false;
         handler.removeCallbacks(rebind);
-        if (running) message = "Shizukuが停止した（再起動を待っている）";
+        handler.removeCallbacks(bindTimeout);
+        if (running) {
+            message = "Shizukuが停止した（再起動を待っている）";
+            notifyTile();
+        }
     };
 
     static Shizuku.UserServiceArgs args(String pkg) {

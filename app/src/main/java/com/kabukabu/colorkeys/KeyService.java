@@ -86,6 +86,13 @@ public class KeyService extends IKeyService.Stub {
     private String origCameraGestureDisabled = null;
     private String origLockscreenShowWallet = null;
 
+    // Survives a crash / Shizuku restart of this process: the values the
+    // power gesture had before we suppressed it. Without this a restarted
+    // service read back its own suppressed values as "originals" and the
+    // user's wallet / double-press gesture stayed off forever.
+    private static final String POWER_ORIG_FILE =
+            "/data/local/tmp/colorkeys_power_gesture.json";
+
     // Camera-control (Quick Button) original-action suppression.
     // There is no known settings key that disables the stock Quick
     // Button behaviour (double-press launches camera, press = shutter,
@@ -93,16 +100,20 @@ public class KeyService extends IKeyService.Stub {
     // camera app's own settings). So when a camera_* trigger is
     // assigned, we EVIOCGRAB the input device that carries the button
     // code: the kernel then delivers its events only to us and the
-    // system/camera app never sees them. Only done when that device
-    // does not also carry power/volume/snap/touch, otherwise grabbing
-    // would break those keys and we log why we skipped it.
+    // system/camera app never sees them.
+    //
+    // libcore only offers ioctlInt(fd, cmd), which passes a POINTER to an
+    // int (there is no (fd, cmd, int) variant -- v0.3.4/0.3.5 looked one
+    // up by reflection, got NoSuchMethodException and never grabbed).
+    // For EVIOCGRAB any non-NULL argument means "grab", so the grab works
+    // through that call; it is released by closing the fd. The UI_SET_*
+    // uinput ioctls need a plain int and cannot be done from Java, so the
+    // forwarding device is created with the system "uinput" shell tool.
     private static final int EVIOCGRAB = 0x40044590;
-    // uinput ioctls (linux/uinput.h)
-    private static final int UI_SET_EVBIT = 0x40045564;
-    private static final int UI_SET_KEYBIT = 0x40045565;
-    private static final int UI_DEV_CREATE = 0x5501;
-    private static final int UI_DEV_DESTROY = 0x5502;
     private static final String FORWARD_DEVICE_NAME = "ColorKeysForward";
+    private static final String WALLET_PKG = "com.finshell.wallet";
+    private static final String STILL_IMAGE_CAMERA =
+            "android.media.action.STILL_IMAGE_CAMERA";
     // OPPO/OnePlus "Spruce" Quick Button synthesized codes
     // (sys_key_layout_config.xml): 720 light press, 721 hard press,
     // 722 short press, 723 long press, 724 double click, 725/726 swipe
@@ -139,11 +150,51 @@ public class KeyService extends IKeyService.Stub {
     private final Map<String, String> deviceNames = new ConcurrentHashMap<>();
     private final Map<String, String> deviceBaseLines =
             new ConcurrentHashMap<>();
+    private final Map<String, Set<String>> deviceEvTypes =
+            new ConcurrentHashMap<>();
+    // keys currently held per device (code -> down time), used so the
+    // grab is never taken or dropped in the middle of a press (that left
+    // Android with a key that never came back up, e.g. power -> long press)
+    private final Map<String, Map<Integer, Long>> heldKeys =
+            new ConcurrentHashMap<>();
     private volatile String cameraGrabState = "未判定";
     private volatile boolean cameraGrabbed = false;
     private volatile String grabbedPath = null;
-    private FileOutputStream uinputOut = null;
-    private final Object uinputLock = new Object();
+    private volatile String grabWaitPath = null;
+    private volatile long grabStartUs = 0;
+    private FileInputStream grabIn = null; // guarded by grabLock
+    private final Object grabLock = new Object();
+    // uinput forwarding device (system "uinput -" tool fed with JSON)
+    private final Object fwdLock = new Object(); // lock order: grabLock -> fwdLock
+    private Process fwdProc = null;               // guarded by fwdLock
+    private java.io.OutputStream fwdOut = null;   // guarded by fwdLock
+    private String fwdForPath = null;             // guarded by fwdLock
+    private final Set<Integer> fwdHeld = new HashSet<>(); // guarded by fwdLock
+    private volatile String fwdName = null;
+    private volatile String fwdEventPath = null;
+    private volatile String fwdSourcePath = null;
+    private volatile long fwdRetryAt = 0;
+    private final ExecutorService grabExec =
+            Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "ck-grab-sync");
+                t.setDaemon(true);
+                return t;
+            });
+    private final java.util.concurrent.atomic.AtomicBoolean grabSyncQueued =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+
+    // camera launch: resolved once, launched by a direct binder call
+    private volatile android.content.ComponentName cameraComponent = null;
+    private volatile boolean cameraResolving = false;
+    private volatile boolean directStartBroken = false;
+    private volatile Object atmService = null;
+    private volatile Method startAsUser = null;
+    private volatile boolean fastFgBroken = false;
+    private volatile Object amService = null;
+    private volatile Method getTasksMethod = null;
+    // Spruce gesture codes (723 long / 724 double) vs. the 722 presses
+    private volatile long cameraDoubleFiredAt = 0;
+    private volatile long cameraGestureUntil = 0;
 
     private final ScheduledExecutorService timer =
             Executors.newSingleThreadScheduledExecutor(r -> {
@@ -171,6 +222,7 @@ public class KeyService extends IKeyService.Stub {
 
     public KeyService() {
         log("service start uid=" + android.os.Process.myUid());
+        loadPowerOriginals();
         Thread t = new Thread(this::scanLoop, "ck-scan");
         t.setDaemon(true);
         t.start();
@@ -205,8 +257,10 @@ public class KeyService extends IKeyService.Stub {
                 excludedPkgs = Collections.unmodifiableSet(set);
             }
             if (o.has("actions")) actions = o.getJSONObject("actions");
+            fwdRetryAt = 0;
             syncPowerDoubleGesture();
-            syncCameraGrab();
+            requestGrabSync();
+            if (cameraActionAssigned()) prepareCameraLaunchAsync();
             log("configure snap=" + codeSnap + " camera=" + codeCamera
                     + " navHold=" + navHoldMs + "ms excluded=" + excludedPkgs.size());
         } catch (Exception e) {
@@ -224,9 +278,7 @@ public class KeyService extends IKeyService.Stub {
         // screen-off double-click launching the camera is harmless
         // when camera_single also opens the camera) and re-acquired
         // when the screen comes back on.
-        if (wasOn != screenOn) {
-            try { syncCameraGrab(); } catch (Exception ignored) {}
-        }
+        if (wasOn != screenOn) requestGrabSync();
     }
 
     @Override public String status() {
@@ -248,6 +300,11 @@ public class KeyService extends IKeyService.Stub {
           .append(getSecure("double_tap_power_button_gesture"))
           .append('\n');
         sb.append("camera button grab: ").append(cameraGrabState).append('\n');
+        sb.append("camera launch: ")
+          .append(cameraComponent != null
+                  ? cameraComponent.flattenToShortString() : "(implicit)")
+          .append(directStartBroken ? " via am start" : " direct")
+          .append('\n');
         sb.append("lockscreen_show_wallet=")
           .append(getSecure("lockscreen_show_wallet")).append('\n');
         sb.append("--- related settings keys ---\n")
@@ -321,12 +378,13 @@ public class KeyService extends IKeyService.Stub {
     }
 
     @Override public void destroy() {
-        synchronized (this) { releaseCameraGrabLocked(); }
-        cameraGrabbed = false;
-        restorePowerDoubleGesture();
         alive = false;
+        synchronized (grabLock) { releaseCameraGrabLocked(); }
+        stopForwarder();
+        restorePowerDoubleGesture();
         timer.shutdownNow();
         dispatcher.shutdownNow();
+        grabExec.shutdownNow();
         log("service destroy");
         System.exit(0);
     }
@@ -374,7 +432,7 @@ public class KeyService extends IKeyService.Stub {
             // settings back; re-apply suppression if it drifted.
             if (++tick % 10 == 0) {
                 try { syncPowerDoubleGesture(); } catch (Exception ignored) {}
-                try { syncCameraGrab(); } catch (Exception ignored) {}
+                requestGrabSync();
             }
             try { Thread.sleep(3000); } catch (InterruptedException e) { return; }
         }
@@ -409,6 +467,11 @@ public class KeyService extends IKeyService.Stub {
     private int[] queryAbsMax(String path) {
         int maxX = 0, maxY = 0;
         Set<Integer> keys = new HashSet<>();
+        Set<String> types = new HashSet<>();
+        // Event nodes are reused when devices come and go (our own
+        // forwarding device included): never inherit a previous owner's
+        // name or key codes.
+        String prevName = deviceNames.remove(path);
         Process p = null;
         try {
             p = new ProcessBuilder("getevent", "-lp", path).redirectErrorStream(true).start();
@@ -426,6 +489,8 @@ public class KeyService extends IKeyService.Stub {
                                     trimmed.substring(q1 + 1, q2));
                         }
                     }
+                    java.util.regex.Matcher tm = EV_TYPE_HEADER.matcher(line);
+                    if (tm.find()) types.add(tm.group(1));
                     if (line.contains("ABS_MT_POSITION_X")) maxX = parseMax(line);
                     else if (line.contains("ABS_MT_POSITION_Y")) maxY = parseMax(line);
                     if (line.contains("KEY (0001):")) {
@@ -451,13 +516,21 @@ public class KeyService extends IKeyService.Stub {
         } finally {
             if (p != null) p.destroy();
         }
-        // Keep any codes observed live before this (re)query.
+        // Keep codes observed live before this (re)query, but only while
+        // the node still belongs to the same device.
         Set<Integer> prev = deviceKeyCodes.get(path);
-        if (prev != null) keys.addAll(prev);
+        if (prev != null && prevName != null
+                && prevName.equals(deviceNames.get(path))) {
+            keys.addAll(prev);
+        }
+        deviceEvTypes.put(path, types);
         deviceKeyCodes.put(path,
                 Collections.synchronizedSet(new HashSet<>(keys)));
         return new int[]{maxX, maxY};
     }
+
+    private static final java.util.regex.Pattern EV_TYPE_HEADER =
+            java.util.regex.Pattern.compile("^\\s*([A-Z]+)\\s*\\(00[0-9a-f]{2}\\):");
 
     private void parseKeyTokens(String text, Set<Integer> out) {
         for (String tok : text.trim().split("\\s+")) {
@@ -511,15 +584,16 @@ public class KeyService extends IKeyService.Stub {
 
     private void readDevice(String path) {
         boolean opened = false;
+        boolean skippedOwn = false;
         long openedAt = 0;
         try {
             int[] absMax = queryAbsMax(path);
             int maxX = absMax[0], maxY = absMax[1];
-            if (FORWARD_DEVICE_NAME.equals(deviceNames.get(path))) {
+            if (isOwnForwardDevice(path)) {
                 // Our own uinput forwarding device: reading it would
                 // re-trigger on every forwarded power/volume press.
-                deviceLines.put(path, path + " (" + FORWARD_DEVICE_NAME
-                        + " 転送デバイス・読まない)");
+                skippedOwn = true;
+                deviceLines.put(path, path + " (ColorKeys転送デバイス・読まない)");
                 updateDevicesInfo();
                 return;
             }
@@ -538,7 +612,7 @@ public class KeyService extends IKeyService.Stub {
                 deviceBaseLines.put(path, base);
                 refreshDeviceLine(path);
                 log("reading " + path + (touch != null ? " (touch)" : ""));
-                syncCameraGrab();
+                requestGrabSync();
                 while (alive) {
                     int n = in.read(buf);
                     if (n <= 0) break;
@@ -546,7 +620,6 @@ public class KeyService extends IKeyService.Stub {
                         int type = u16(buf, o + 16);
                         int code = u16(buf, o + 18);
                         int value = s32(buf, o + 20);
-                        maybeForward(path, buf, o, type, code);
                         if (type == EV_KEY) onKey(path, code, value, touch != null);
                         else if (type == EV_ABS && touch != null) touch.onAbs(code, value);
                         else if (type == EV_SYN && touch != null) touch.onFrame();
@@ -559,11 +632,13 @@ public class KeyService extends IKeyService.Stub {
             }
         } finally {
             long now = SystemClock.elapsedRealtime();
-            long delay = !opened ? 60000 : (now - openedAt > 10000 ? 1000 : 30000);
+            long delay = skippedOwn ? 30000
+                    : !opened ? 60000 : (now - openedAt > 10000 ? 1000 : 30000);
             retryAfter.put(path, now + delay);
             deviceFds.remove(path);
+            heldKeys.remove(path);
             if (path.equals(grabbedPath)) {
-                synchronized (this) { releaseCameraGrabLocked(); }
+                synchronized (grabLock) { releaseCameraGrabLocked(); }
             }
             deviceLines.remove(path);
             deviceBaseLines.remove(path);
@@ -586,33 +661,12 @@ public class KeyService extends IKeyService.Stub {
         updateDevicesInfo();
     }
 
-    /** While the camera device is grabbed, re-inject every event that
-     *  is not a Spruce Quick Button code through the uinput device so
-     *  power/volume/home/Snap on the same node keep working. Spruce
-     *  codes are swallowed: that is what stops the stock shutter /
-     *  zoom / double-click camera launch. */
-    private void maybeForward(String path, byte[] buf, int off,
-            int type, int code) {
-        if (!cameraGrabbed || !path.equals(grabbedPath)) return;
-        if (type == EV_KEY && isSpruceCode(code)) return;
-        FileOutputStream out = uinputOut;
-        if (out == null) return;
-        byte[] ev = new byte[24];
-        System.arraycopy(buf, off, ev, 0, 24);
-        // Zero the timeval; the kernel stamps it on injection.
-        java.util.Arrays.fill(ev, 0, 16, (byte) 0);
-        synchronized (uinputLock) {
-            try {
-                out.write(ev);
-                out.flush();
-            } catch (Exception e) {
-                log("uinput forward failed: " + e.getMessage());
-            }
-        }
-    }
-
     private static int u16(byte[] b, int o) {
         return (b[o] & 0xff) | ((b[o + 1] & 0xff) << 8);
+    }
+
+    private static long s64(byte[] b, int o) {
+        return (s32(b, o) & 0xffffffffL) | ((long) s32(b, o + 4) << 32);
     }
 
     private static int s32(byte[] b, int o) {
@@ -746,8 +800,44 @@ public class KeyService extends IKeyService.Stub {
                 || assigned("camera_long");
     }
 
-    private synchronized void syncCameraGrab() {
-        boolean want = cameraTriggerAssigned() && screenInteractive;
+    /** Grab/forwarder changes run on one background thread: they can
+     *  take a second (uinput tool start-up) and must never block a key
+     *  reader or a binder call from the app. Coalesces bursts. */
+    private void requestGrabSync() {
+        if (!alive || !grabSyncQueued.compareAndSet(false, true)) return;
+        try {
+            grabExec.execute(() -> {
+                grabSyncQueued.set(false);
+                try {
+                    syncCameraGrab();
+                } catch (Throwable t) {
+                    log("grab sync error: " + t);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            grabSyncQueued.set(false);
+        }
+    }
+
+    private boolean isHeld(String path) {
+        Map<Integer, Long> h = heldKeys.get(path);
+        if (h == null || h.isEmpty()) return false;
+        long now = SystemClock.elapsedRealtime();
+        // A missed UP (reader restarted mid-press) must not block the
+        // grab forever.
+        h.values().removeIf(t -> now - t > 10000);
+        return !h.isEmpty();
+    }
+
+    private void syncCameraGrab() {
+        synchronized (grabLock) {
+            syncCameraGrabLocked();
+        }
+    }
+
+    private void syncCameraGrabLocked() {
+        boolean assignedCam = cameraTriggerAssigned();
+        boolean want = alive && assignedCam && screenInteractive;
         // Find the device carrying the camera code. On the target
         // device this is the same node as power/volume/home/Snap
         // (event8 keys=[102,114,115,116,720..728,735..]), so a plain
@@ -757,22 +847,25 @@ public class KeyService extends IKeyService.Stub {
         // grab at all (power/volume must never be sacrificed).
         String candidate = null;
         Set<Integer> candidateKeys = null;
-        for (Map.Entry<String, FileDescriptor> e : deviceFds.entrySet()) {
-            Set<Integer> kc = deviceKeyCodes.get(e.getKey());
+        for (String p : deviceFds.keySet()) {
+            Set<Integer> kc = deviceKeyCodes.get(p);
             if (kc != null && kc.contains(codeCamera)) {
-                candidate = e.getKey();
+                candidate = p;
                 candidateKeys = kc;
                 break;
             }
         }
         if (!want) {
+            grabWaitPath = null;
             if (cameraGrabbed) {
                 releaseCameraGrabLocked();
                 log("camera button grab released ("
-                        + (screenInteractive ? "unassigned" : "screen off")
-                        + ")");
+                        + (!assignedCam ? "unassigned" : "screen off") + ")");
             }
-            cameraGrabState = cameraTriggerAssigned()
+            // The forwarding device is kept while the screen is off so
+            // re-grabbing on wake is instant; dropped when unassigned.
+            if (!assignedCam || !alive) stopForwarder();
+            cameraGrabState = assignedCam
                     ? "画面OFF中は解放（画面ONで排他取得）"
                     : "未取得（カメラトリガー未割当）";
             return;
@@ -782,22 +875,43 @@ public class KeyService extends IKeyService.Stub {
                     + "、ボタン押下の観測待ち）";
             return;
         }
-        if (cameraGrabbed && candidate.equals(grabbedPath)) {
-            cameraGrabState = "排他取得中 " + candidate
-                    + (uinputOut != null ? "（他キーはuinput転送、"
-                            + "Spruce 720-728は遮断）" : "")
-                    + " keys=" + sortedKeys(candidateKeys);
-            return;
-        }
-        if (cameraGrabbed) releaseCameraGrabLocked();
         boolean shared = candidateKeys.contains(KEY_POWER)
                 || candidateKeys.contains(KEY_VOLUMEUP)
                 || candidateKeys.contains(KEY_VOLUMEDOWN)
                 || candidateKeys.contains(codeSnap)
                 || candidateKeys.contains(102);
+        if (cameraGrabbed && candidate.equals(grabbedPath)) {
+            if (!shared || forwarderAlive(candidate)) {
+                cameraGrabState = "排他取得中 " + candidate
+                        + (shared ? "（他キーはuinput転送、"
+                                + "Spruce 720-728は遮断）" : "")
+                        + " keys=" + sortedKeys(candidateKeys);
+                return;
+            }
+            // forwarder died while grabbed: power/volume would be dead
+            log("uinput forwarder gone while grabbed; re-creating");
+            releaseCameraGrabLocked();
+        }
+        if (cameraGrabbed) releaseCameraGrabLocked();
+        Set<String> types = deviceEvTypes.get(candidate);
+        if (shared && types != null
+                && (types.contains("SW") || types.contains("REL"))) {
+            cameraGrabState = "不可: " + candidate + " はスイッチ等も載っていて"
+                    + "転送できない（カメラアプリの設定でクイックボタンをOFFにして）";
+            log("camera grab skipped: " + candidate + " also has " + types);
+            return;
+        }
+        if (isHeld(candidate)) {
+            grabWaitPath = candidate;
+            cameraGrabState = "待機中（キーが離されたら排他取得）";
+            return;
+        }
         if (shared) {
-            String err = createForwardDevice(candidateKeys);
+            if (SystemClock.elapsedRealtime() < fwdRetryAt) return; // keep last state
+            String err = ensureForwarder(candidate, candidateKeys);
             if (err != null) {
+                // don't respawn the tool every 30 s when it cannot work
+                fwdRetryAt = SystemClock.elapsedRealtime() + 120000;
                 cameraGrabState = "不可: " + candidate
                         + " は電源/音量等と共用で、uinput転送デバイスを"
                         + "作れなかった: " + err
@@ -805,11 +919,18 @@ public class KeyService extends IKeyService.Stub {
                 log("camera grab skipped (shared, no uinput): " + err);
                 return;
             }
+            // a key may have gone down while the forwarder started
+            if (isHeld(candidate)) {
+                grabWaitPath = candidate;
+                cameraGrabState = "待機中（キーが離されたら排他取得）";
+                return;
+            }
+        } else {
+            stopForwarder();
         }
-        String err = ioctlInt(deviceFds.get(candidate), EVIOCGRAB, 1);
+        grabWaitPath = null;
+        String err = grabDeviceLocked(candidate, shared);
         if (err == null) {
-            cameraGrabbed = true;
-            grabbedPath = candidate;
             cameraGrabState = "排他取得中 " + candidate
                     + (shared ? "（他キーはuinput転送、"
                             + "Spruce 720-728は遮断）" : "")
@@ -817,7 +938,6 @@ public class KeyService extends IKeyService.Stub {
             log("camera button grabbed " + candidate
                     + (shared ? " with uinput forwarding" : ""));
         } else {
-            destroyForwardDevice();
             cameraGrabState = "失敗 " + candidate + ": " + err;
             log("camera grab failed " + candidate + ": " + err);
         }
@@ -830,87 +950,378 @@ public class KeyService extends IKeyService.Stub {
         return sorted.toString();
     }
 
-    /** Caller must hold this object's monitor (syncCameraGrab /
-     *  destroy / reader teardown). */
-    private void releaseCameraGrabLocked() {
-        if (grabbedPath != null) {
-            FileDescriptor fd = deviceFds.get(grabbedPath);
-            if (fd != null) ioctlInt(fd, EVIOCGRAB, 0);
-        }
-        grabbedPath = null;
-        cameraGrabbed = false;
-        destroyForwardDevice();
-    }
-
-    /** Create the uinput device used to re-inject non-Spruce keys
-     *  from the grabbed node. Returns null on success, else the
-     *  error (caller must not grab in that case). */
-    private String createForwardDevice(Set<Integer> keys) {
-        destroyForwardDevice();
-        FileOutputStream out = null;
+    /** Opens a second fd on the device and grabs through it; a dedicated
+     *  thread reads the grabbed fd (forwarding + trigger detection) while
+     *  the normal reader's fd simply receives nothing. Caller holds
+     *  grabLock. */
+    private String grabDeviceLocked(String path, boolean forward) {
+        FileInputStream in = null;
         try {
-            out = new FileOutputStream("/dev/uinput");
-            FileDescriptor fd = out.getFD();
-            String err = ioctlInt(fd, UI_SET_EVBIT, EV_SYN);
-            if (err == null) err = ioctlInt(fd, UI_SET_EVBIT, EV_KEY);
-            if (err != null) throw new IllegalStateException(err);
-            Set<Integer> forward = new HashSet<>(keys);
-            forward.add(KEY_POWER);
-            forward.add(KEY_VOLUMEUP);
-            forward.add(KEY_VOLUMEDOWN);
-            forward.add(102);
-            forward.add(212);
-            for (int c = 735; c <= 738; c++) forward.add(c);
-            for (int code : forward) {
-                if (isSpruceCode(code)) continue;
-                ioctlInt(fd, UI_SET_KEYBIT, code);
+            in = new FileInputStream(path);
+            String err = ioctlGrab(in.getFD());
+            if (err != null) {
+                try { in.close(); } catch (Exception ignored) {}
+                return err;
             }
-            // struct uinput_user_dev: name[80], input_id(4x u16),
-            // ff_effects_max(u32), absmax/min/fuzz/flat[64] each.
-            byte[] dev = new byte[80 + 8 + 4 + 64 * 4 * 4];
-            byte[] name = FORWARD_DEVICE_NAME.getBytes("UTF-8");
-            System.arraycopy(name, 0, dev, 0,
-                    Math.min(name.length, 79));
-            dev[80] = 0x03; // BUS_USB
-            dev[82] = 0x34; dev[83] = 0x12; // vendor 0x1234
-            dev[84] = 0x78; dev[85] = 0x56; // product 0x5678
-            dev[86] = 0x01; // version 1
-            out.write(dev);
-            out.flush();
-            err = ioctlInt(fd, UI_DEV_CREATE, 0);
-            if (err != null) throw new IllegalStateException(err);
-            uinputOut = out;
-            log("uinput forwarding device created");
+            // Events stamped before this were also delivered to Android
+            // and to the normal reader: the grab thread drops them.
+            grabStartUs = System.currentTimeMillis() * 1000L;
+            grabIn = in;
+            grabbedPath = path;
+            cameraGrabbed = true;
+            final FileInputStream fin = in;
+            Thread t = new Thread(() -> grabReadLoop(path, fin, forward),
+                    "ck-grab");
+            t.setDaemon(true);
+            t.start();
             return null;
         } catch (Exception e) {
-            if (out != null) {
-                try { out.close(); } catch (Exception ignored) {}
+            if (in != null) {
+                try { in.close(); } catch (Exception ignored) {}
             }
-            Throwable c = e.getCause() != null ? e.getCause() : e;
-            return String.valueOf(c);
+            return String.valueOf(e);
         }
     }
 
-    private void destroyForwardDevice() {
-        FileOutputStream out = uinputOut;
-        uinputOut = null;
-        if (out == null) return;
-        try { ioctlInt(out.getFD(), UI_DEV_DESTROY, 0); }
-        catch (Exception ignored) {}
-        try { out.close(); } catch (Exception ignored) {}
+    private void grabReadLoop(String path, FileInputStream in, boolean forward) {
+        byte[] buf = new byte[24 * 64];
+        StringBuilder frame = new StringBuilder();
+        long started = SystemClock.elapsedRealtime();
+        boolean forwardFailed = false;
+        try {
+            while (alive) {
+                int n = in.read(buf);
+                if (n <= 0) break;
+                for (int o = 0; o + 24 <= n; o += 24) {
+                    long tUs = s64(buf, o) * 1000000L + s64(buf, o + 8);
+                    long g = grabStartUs;
+                    if (tUs < g && g - tUs < 2000000L) continue;
+                    int type = u16(buf, o + 16);
+                    int code = u16(buf, o + 18);
+                    int value = s32(buf, o + 20);
+                    if (forward && !forwardEvent(frame, type, code, value)) {
+                        forwardFailed = true;
+                    }
+                    if (type == EV_KEY) onKey(path, code, value, false);
+                }
+                if (forwardFailed) break;
+            }
+        } catch (Exception e) {
+            if (grabIn == in) log("grab reader stopped " + path + ": " + e.getMessage());
+        } finally {
+            boolean mine;
+            synchronized (grabLock) {
+                mine = grabIn == in;
+                if (mine) releaseCameraGrabLocked();
+            }
+            if (mine && forwardFailed) {
+                log("uinput forward failed; grab released (keys go direct)");
+                stopForwarder();
+            }
+            if (mine && alive) {
+                // retry later, not in a tight loop
+                long wait = SystemClock.elapsedRealtime() - started < 5000 ? 5000 : 500;
+                try {
+                    timer.schedule(this::requestGrabSync, wait, TimeUnit.MILLISECONDS);
+                } catch (RejectedExecutionException ignored) {}
+            }
+        }
     }
 
-    /** ioctl(fd, req, int) via libcore hidden API (shell uid can
-     *  reflect it). Returns null on success. */
-    private String ioctlInt(FileDescriptor fd, int req, int arg) {
+    /** Caller holds grabLock (or the service is going away). Closing the
+     *  grabbing fd is what ends EVIOCGRAB. */
+    private void releaseCameraGrabLocked() {
+        cameraGrabbed = false;
+        FileInputStream in = grabIn;
+        grabIn = null;
+        grabbedPath = null;
+        if (in != null) {
+            try { in.close(); } catch (Exception ignored) {}
+        }
+        releaseForwardedKeys();
+    }
+
+    // ---------- uinput forwarding (system "uinput -" tool) ----------
+
+    private boolean isOwnForwardDevice(String path) {
+        String ep = fwdEventPath;
+        if (ep != null) return path.equals(ep);
+        String name = deviceNames.get(path);
+        if (name == null) return false;
+        if (FORWARD_DEVICE_NAME.equals(name)) return isVirtualInput(path);
+        // forwarder still starting: its node is not known yet
+        String fn = fwdName;
+        return fn != null && fn.equals(name) && !path.equals(fwdSourcePath)
+                && isVirtualInput(path);
+    }
+
+    private static boolean isVirtualInput(String path) {
+        try {
+            String node = new File(path).getName();
+            return new File("/sys/class/input/" + node + "/device")
+                    .getCanonicalPath().contains("/devices/virtual/");
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static String readSys(String p) {
+        try (BufferedReader r = new BufferedReader(new java.io.FileReader(p))) {
+            String l = r.readLine();
+            return l == null ? "" : l.trim();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static int sysHex(String p) {
+        try { return Integer.parseInt(readSys(p), 16) & 0xffff; }
+        catch (Exception e) { return 0; }
+    }
+
+    private static String jsonStr(String s) {
+        StringBuilder b = new StringBuilder("\"");
+        for (char c : s.toCharArray()) {
+            if (c == '"' || c == '\\') b.append('\\').append(c);
+            else if (c >= 0x20) b.append(c);
+        }
+        return b.append('"').toString();
+    }
+
+    private boolean forwarderAlive(String path) {
+        synchronized (fwdLock) {
+            return fwdProc != null && fwdProc.isAlive() && path.equals(fwdForPath);
+        }
+    }
+
+    /** Starts (or keeps) the forwarding device for the given node. The
+     *  device copies the node's name and vendor/product, so Android picks
+     *  the same key layout for it (with a made-up name, scan codes such as
+     *  the Snap Key 735 had no mapping). Returns null on success. */
+    private String ensureForwarder(String path, Set<Integer> keys) {
+        if (forwarderAlive(path)) return null;
+        stopForwarder();
+        String bin = new File("/system/bin/uinput").exists()
+                ? "/system/bin/uinput" : "uinput";
+        String node = new File(path).getName();
+        String name = deviceNames.get(path);
+        if (name == null || name.isEmpty()) name = FORWARD_DEVICE_NAME;
+        int vid = sysHex("/sys/class/input/" + node + "/device/id/vendor");
+        int pid = sysHex("/sys/class/input/" + node + "/device/id/product");
+        StringBuilder keyList = new StringBuilder();
+        Set<Integer> forward = new java.util.TreeSet<>(keys);
+        forward.add(KEY_POWER);
+        forward.add(KEY_VOLUMEUP);
+        forward.add(KEY_VOLUMEDOWN);
+        for (int code : forward) {
+            if (isSpruceCode(code) || code <= 0 || code > 0x2ff) continue;
+            if (keyList.length() > 0) keyList.append(',');
+            keyList.append(code);
+        }
+        String register = "{\"id\":1,\"command\":\"register\",\"name\":"
+                + jsonStr(name) + ",\"vid\":" + vid + ",\"pid\":" + pid
+                + ",\"bus\":\"usb\",\"configuration\":["
+                + "{\"type\":100,\"data\":[1]},"
+                + "{\"type\":101,\"data\":[" + keyList + "]}]}\n";
+        Set<String> before = listVirtualInputs();
+        Process p = null;
+        try {
+            fwdName = name;
+            fwdSourcePath = path;
+            p = new ProcessBuilder(bin, "-").redirectErrorStream(true).start();
+            final Process proc = p;
+            Thread drain = new Thread(() -> drainForwarder(proc), "ck-uinput-out");
+            drain.setDaemon(true);
+            drain.start();
+            java.io.OutputStream out = p.getOutputStream();
+            out.write(register.getBytes("UTF-8"));
+            out.flush();
+            String evPath = null;
+            long deadline = SystemClock.elapsedRealtime() + 3000;
+            while (SystemClock.elapsedRealtime() < deadline && p.isAlive()) {
+                evPath = findNewVirtualInput(before, name);
+                if (evPath != null) break;
+                Thread.sleep(20);
+            }
+            if (evPath == null) {
+                String why = p.isAlive() ? "timeout" : "exit=" + p.exitValue();
+                p.destroy();
+                fwdName = null;
+                return "uinputツールで仮想デバイスを作れなかった（" + why + "）";
+            }
+            fwdEventPath = evPath;
+            // let InputReader open the new node before anything is sent
+            Thread.sleep(150);
+            synchronized (fwdLock) {
+                fwdProc = p;
+                fwdOut = out;
+                fwdForPath = path;
+                fwdHeld.clear();
+            }
+            log("uinput forwarding device ready " + evPath + " name=\"" + name
+                    + "\" vid=" + Integer.toHexString(vid)
+                    + " pid=" + Integer.toHexString(pid));
+            return null;
+        } catch (Exception e) {
+            if (p != null) p.destroy();
+            fwdName = null;
+            fwdEventPath = null;
+            return String.valueOf(e);
+        }
+    }
+
+    private void drainForwarder(Process proc) {
+        int lines = 0;
+        try (BufferedReader r = new BufferedReader(
+                new InputStreamReader(proc.getInputStream()))) {
+            String line;
+            while ((line = r.readLine()) != null) {
+                if (lines++ < 8) log("uinput: " + line);
+            }
+        } catch (Exception ignored) {}
+        // The tool exited (EOF): if it was the live forwarder while the
+        // device is grabbed, power/volume would be swallowed -> release.
+        boolean current;
+        synchronized (fwdLock) { current = fwdProc == proc; }
+        if (current && alive) {
+            log("uinput forwarder exited unexpectedly");
+            synchronized (grabLock) {
+                if (cameraGrabbed) releaseCameraGrabLocked();
+            }
+            stopForwarder();
+            try {
+                timer.schedule(this::requestGrabSync, 3000, TimeUnit.MILLISECONDS);
+            } catch (RejectedExecutionException ignored) {}
+        }
+    }
+
+    private static Set<String> listVirtualInputs() {
+        Set<String> out = new HashSet<>();
+        String[] l = new File("/sys/devices/virtual/input").list();
+        if (l != null) Collections.addAll(out, l);
+        return out;
+    }
+
+    private static String findNewVirtualInput(Set<String> before, String name) {
+        String[] l = new File("/sys/devices/virtual/input").list();
+        if (l == null) return null;
+        for (String d : l) {
+            if (before.contains(d) || !d.startsWith("input")) continue;
+            String base = "/sys/devices/virtual/input/" + d;
+            if (!name.equals(readSys(base + "/name"))) continue;
+            String[] sub = new File(base).list();
+            if (sub == null) continue;
+            for (String e : sub) {
+                if (e.startsWith("event")) return "/dev/input/" + e;
+            }
+        }
+        return null;
+    }
+
+    private void stopForwarder() {
+        Process p;
+        java.io.OutputStream out;
+        synchronized (fwdLock) {
+            p = fwdProc;
+            out = fwdOut;
+            fwdProc = null;
+            fwdOut = null;
+            fwdForPath = null;
+            fwdHeld.clear();
+        }
+        fwdName = null;
+        fwdEventPath = null;
+        // EOF makes the tool unregister the device; the kernel then
+        // releases any key still held on it.
+        if (out != null) {
+            try { out.close(); } catch (Exception ignored) {}
+        }
+        if (p != null) {
+            try {
+                if (!p.waitFor(500, TimeUnit.MILLISECONDS)) p.destroy();
+            } catch (InterruptedException e) {
+                p.destroy();
+            }
+        }
+    }
+
+    /** Grab thread only. Buffers one evdev frame and sends it as one
+     *  inject command on SYN_REPORT. Spruce codes are swallowed (that is
+     *  what stops the stock shutter/zoom/camera launch); only keys are
+     *  forwarded. Returns false when the forwarder is gone. */
+    private boolean forwardEvent(StringBuilder frame, int type, int code, int value) {
+        if (type == EV_KEY) {
+            if (isSpruceCode(code)) return true;
+            frame.append(type).append(',').append(code).append(',')
+                 .append(value).append(',');
+            synchronized (fwdLock) {
+                if (value == 0) fwdHeld.remove(code);
+                else fwdHeld.add(code);
+            }
+            return true;
+        }
+        if (type != EV_SYN || code != 0 || frame.length() == 0) return true;
+        frame.append("0,0,0");
+        String cmd = "{\"id\":1,\"command\":\"inject\",\"events\":["
+                + frame + "]}\n";
+        frame.setLength(0);
+        synchronized (fwdLock) {
+            if (fwdOut == null || fwdProc == null || !fwdProc.isAlive()) {
+                return false;
+            }
+            try {
+                fwdOut.write(cmd.getBytes("UTF-8"));
+                fwdOut.flush();
+                return true;
+            } catch (Exception e) {
+                log("uinput forward failed: " + e.getMessage());
+                return false;
+            }
+        }
+    }
+
+    /** On ungrab while a forwarded key is still down, Android would see
+     *  its UP on the real node (never pressed there) and keep the
+     *  forwarded copy held: send the UPs ourselves. */
+    private void releaseForwardedKeys() {
+        synchronized (fwdLock) {
+            if (fwdHeld.isEmpty()) return;
+            StringBuilder ev = new StringBuilder();
+            for (int c : fwdHeld) ev.append("1,").append(c).append(",0,");
+            fwdHeld.clear();
+            if (fwdOut == null) return;
+            try {
+                fwdOut.write(("{\"id\":1,\"command\":\"inject\",\"events\":["
+                        + ev + "0,0,0]}\n").getBytes("UTF-8"));
+                fwdOut.flush();
+            } catch (Exception ignored) {}
+        }
+    }
+
+    /** EVIOCGRAB through libcore's ioctlInt(fd, cmd), which passes a
+     *  pointer (non-NULL = grab). Older releases take a third
+     *  MutableInt/Int32Ref argument, also passed by pointer. */
+    private String ioctlGrab(FileDescriptor fd) {
         if (fd == null) return "fd null";
         try {
             Class<?> libcore = Class.forName("libcore.io.Libcore");
             Object os = libcore.getField("os").get(null);
-            Method m = os.getClass().getMethod("ioctlInt",
-                    FileDescriptor.class, int.class, int.class);
-            m.invoke(os, fd, req, arg);
-            return null;
+            for (Method m : os.getClass().getMethods()) {
+                if (!m.getName().equals("ioctlInt")) continue;
+                Class<?>[] pt = m.getParameterTypes();
+                if (pt.length == 2 && pt[0] == FileDescriptor.class
+                        && pt[1] == int.class) {
+                    m.invoke(os, fd, EVIOCGRAB);
+                    return null;
+                }
+                if (pt.length == 3 && pt[0] == FileDescriptor.class
+                        && pt[1] == int.class) {
+                    Object ref = pt[2].getConstructor(int.class).newInstance(0);
+                    m.invoke(os, fd, EVIOCGRAB, ref);
+                    return null;
+                }
+            }
+            return "ioctlInt not found";
         } catch (Exception e) {
             Throwable c = e.getCause() != null ? e.getCause() : e;
             return String.valueOf(c);
@@ -926,10 +1337,12 @@ public class KeyService extends IKeyService.Stub {
         boolean singlePending = false;
         boolean secondPress = false;
         boolean doubleFired = false;
+        boolean singleFiredOnDown = false;
         int token = 0;
     }
 
     private final Map<Integer, KeyState> keyStates = new HashMap<>();
+    private final Map<Integer, Long> spruceDownAt = new ConcurrentHashMap<>();
 
     private String prefixFor(int code) {
         if (code == KEY_POWER) return "power";
@@ -944,67 +1357,116 @@ public class KeyService extends IKeyService.Stub {
         return !"none".equals(actions.optString(triggerId, "none"));
     }
 
+    private KeyState stateFor(int code) {
+        synchronized (keyStates) {
+            return keyStates.computeIfAbsent(code, k -> new KeyState());
+        }
+    }
+
+    /** Spruce codes that are not a press of the button (touch, light
+     *  touch, slide): never usable as the camera trigger code. */
+    private static boolean isSpruceNonPress(int code) {
+        return code == 720 || code == 725 || code == 726 || code == 727;
+    }
+
     private void onKey(String path, int code, int value, boolean fromTouch) {
         if (value != 0 && value != 1) return;
         boolean touchKey = fromTouch || (code >= 0x140 && code <= 0x14f);
-        if (value == 1 && !touchKey && !"logcat".equals(path)) {
+        boolean raw = !touchKey && !"logcat".equals(path);
+        long now = SystemClock.elapsedRealtime();
+        if (raw) {
+            Map<Integer, Long> h = heldKeys.computeIfAbsent(path,
+                    k -> new ConcurrentHashMap<>());
+            if (value == 1) {
+                h.put(code, now);
+            } else {
+                h.remove(code);
+                // a grab that waited for this key to be released
+                if (path.equals(grabWaitPath) && h.isEmpty()) requestGrabSync();
+            }
+        }
+        if (value == 1 && raw) {
             // Learn the device -> codes mapping from live presses too,
             // so grab detection works even if getevent parsing misses
             // a label on some build.
             Set<Integer> kc = deviceKeyCodes.get(path);
             if (kc != null && kc.add(code)) {
                 refreshDeviceLine(path);
-                if (code == codeCamera) syncCameraGrab();
+                if (code == codeCamera) requestGrabSync();
             }
             String name = spruceName(code);
             if (name != null) {
+                if (isSpruceCode(code)) spruceDownAt.put(code, now);
                 log("key down code=" + code + " " + name
-                        + " (" + path + ")");
+                        + " (" + path + (path.equals(grabbedPath) ? " grabbed" : "")
+                        + ")");
             }
+        } else if (value == 0 && raw && isSpruceCode(code)) {
+            // How long the driver holds each synthesized code down: tells
+            // whether 722 is a real hold or an instant pulse.
+            Long d = spruceDownAt.remove(code);
+            log("key up code=" + code + " " + spruceName(code)
+                    + (d != null ? " held=" + (now - d) + "ms" : ""));
         }
         if (value == 1 && learnTarget != null && !touchKey) {
-            if (SystemClock.elapsedRealtime() - learnArmedAt > 30000) {
+            if (now - learnArmedAt > 30000) {
                 learnTarget = null;
                 log("learn expired");
             } else if (("snap".equals(learnTarget) && isSpruceCode(code))
                     || ("camera".equals(learnTarget)
-                            && code >= 735 && code <= 738)) {
+                            && ((code >= 735 && code <= 738)
+                                || isSpruceNonPress(code)))) {
                 // Wrong button pressed during learning (e.g. camera
-                // 722 while learning Snap): keep waiting instead of
-                // consuming the learn slot with the other button.
+                // 722 while learning Snap), or the camera control's
+                // touch/slide codes that arrive before the press code:
+                // keep waiting instead of consuming the learn slot.
                 log("learn ignored " + code + " " + spruceName(code)
-                        + " for " + learnTarget + " (別のボタン)");
+                        + " for " + learnTarget);
             } else {
-            String target = learnTarget;
-            learnTarget = null;
-            log("learned " + target + " code=" + code + " (" + path + ")");
-            IActionCallback cb = callback;
-            if (cb != null) {
-                try { cb.onLearned(target, code); } catch (RemoteException ignored) {}
+                String target = learnTarget;
+                learnTarget = null;
+                log("learned " + target + " code=" + code + " (" + path + ")");
+                IActionCallback cb = callback;
+                if (cb != null) {
+                    try { cb.onLearned(target, code); } catch (RemoteException ignored) {}
+                }
+                return;
             }
+        }
+        // Camera control: the driver reports long press and double click
+        // as their own codes (723 / 724) instead of holding or repeating
+        // 722, so camera_long / camera_double never fired from 722 alone.
+        if (codeCamera == 722 && (code == 723 || code == 724) && raw) {
+            if (value == 1) onSpruceGesture(code, now);
             return;
-            }
         }
         String prefix = prefixFor(code);
         if (prefix == null) {
-            if (value == 1 && !touchKey) log("key down code=" + code + " (" + path + ")");
+            if (value == 1 && !touchKey && spruceName(code) == null) {
+                log("key down code=" + code + " (" + path + ")");
+            }
+            return;
+        }
+        if ("camera".equals(prefix) && now < cameraGestureUntil) {
+            // trailing 722 of a gesture already handled via 723/724
+            if (value == 1) log("camera press ignored (part of handled gesture)");
             return;
         }
         // Only record raw /dev/input timestamp so logcat ACTION_UP isn't dropped
         if ("snap".equals(prefix) && !"logcat".equals(path)) {
-            lastSnapInputAt = SystemClock.elapsedRealtime();
+            lastSnapInputAt = now;
         }
-        long now = SystemClock.elapsedRealtime();
-        KeyState st;
-        synchronized (keyStates) {
-            st = keyStates.computeIfAbsent(code, k -> new KeyState());
-        }
+        KeyState st = stateFor(code);
         if (value == 1) {
             boolean firePowerDoubleNow = false;
+            boolean fireSingleNow = false;
+            boolean hasDouble = assigned(prefix + "_double");
+            boolean hasLong = assigned(prefix + "_long");
             synchronized (st) {
                 st.downAt = now;
                 st.longFired = false;
                 st.doubleFired = false;
+                st.singleFiredOnDown = false;
                 if (st.singlePending && now - st.lastUpAt <= doubleMs) {
                     st.singlePending = false;
                     st.token++;
@@ -1014,24 +1476,31 @@ public class KeyService extends IKeyService.Stub {
                     // Firing on DOWN (not UP) plus handling the camera
                     // launch in this shell process is what keeps the
                     // wallet from flashing in front first.
-                    if ("power".equals(prefix)
-                            && assigned("power_double")) {
+                    if ("power".equals(prefix) && hasDouble) {
                         st.doubleFired = true;
                         firePowerDoubleNow = true;
                     }
                 } else {
                     st.secondPress = false;
+                    // Nothing to tell apart (no double/long assigned):
+                    // fire on DOWN instead of waiting for the release.
+                    if (!hasDouble && !hasLong && assigned(prefix + "_single")) {
+                        st.singleFiredOnDown = true;
+                        fireSingleNow = true;
+                    }
                 }
             }
             if (firePowerDoubleNow) fireTrigger("power_double");
+            if (fireSingleNow) fireTrigger(prefix + "_single");
+            if (!hasLong) return;
             final long myDown = now;
             timer.schedule(() -> {
                 boolean firstTapToo;
                 synchronized (st) {
-                    if (st.downAt != myDown || st.longFired) return;
+                    if (st.downAt != myDown || st.longFired || st.doubleFired) return;
                     if (!assigned(prefix + "_long")) return;
                     st.longFired = true;
-                    firstTapToo = st.secondPress && !st.doubleFired;
+                    firstTapToo = st.secondPress;
                     st.secondPress = false;
                 }
                 if (firstTapToo && assigned(prefix + "_single")) {
@@ -1045,12 +1514,20 @@ public class KeyService extends IKeyService.Stub {
                 if (st.downAt == 0) return;
                 boolean wasLong = st.longFired;
                 boolean wasDouble = st.doubleFired;
+                boolean wasInstant = st.singleFiredOnDown;
                 st.doubleFired = false;
+                st.singleFiredOnDown = false;
                 st.downAt = 0;
-                if (wasLong || wasDouble) return;
+                if (wasLong || wasDouble || wasInstant) {
+                    st.secondPress = false;
+                    return;
+                }
                 if (st.secondPress) {
                     st.secondPress = false;
-                    if (assigned(prefix + "_double")) fire = prefix + "_double";
+                    if (assigned(prefix + "_double")) {
+                        fire = prefix + "_double";
+                        if ("camera".equals(prefix)) cameraDoubleFiredAt = now;
+                    }
                 } else if (!assigned(prefix + "_double")) {
                     if (assigned(prefix + "_single")) fire = prefix + "_single";
                 } else {
@@ -1070,6 +1547,30 @@ public class KeyService extends IKeyService.Stub {
             }
             if (fire != null) fireTrigger(fire);
         }
+    }
+
+    /** 723 (long) / 724 (double) from the camera control driver. */
+    private void onSpruceGesture(int code, long now) {
+        String trig = code == 723 ? "camera_long" : "camera_double";
+        KeyState st = stateFor(722);
+        synchronized (st) {
+            if (code == 724 && now - cameraDoubleFiredAt < 700) return; // already via two 722s
+            if (code == 723 && st.longFired) return;                     // already via hold timer
+            if (!assigned(trig)) return;
+            // cancel the single still waiting for a second press, and
+            // keep the 722 release of this same press from firing
+            st.singlePending = false;
+            st.token++;
+            st.secondPress = false;
+            if (st.downAt != 0) {
+                if (code == 723) st.longFired = true;
+                else st.doubleFired = true;
+            }
+            if (code == 724) cameraDoubleFiredAt = now;
+            cameraGestureUntil = now + 400;
+        }
+        log("camera gesture " + spruceName(code) + " -> " + trig);
+        fireTrigger(trig);
     }
 
     private void logcatSnapWatcher() {
@@ -1176,7 +1677,7 @@ public class KeyService extends IKeyService.Stub {
         // not the AOSP gesture. lockscreen_show_wallet is the AOSP
         // lockscreen-wallet access flag; clearing it covers the
         // lockscreen route. The remaining route is handled by
-        // pre-emptive force-stop in doFire/guardWallet.
+        // wallet guard started in doFire (startWalletGuard).
         putSecure("double_tap_power_button_gesture_enabled", "0");
         putSecure("camera_double_tap_power_gesture_disabled", "1");
         putSecure("lockscreen_show_wallet", "0");
@@ -1191,7 +1692,51 @@ public class KeyService extends IKeyService.Stub {
             powerGestureTargetChanged = false;
         }
         powerGestureAppliedFor = action;
+        savePowerOriginals();
         log("power_double system gesture suppressed (action=" + action + ")");
+    }
+
+    private void savePowerOriginals() {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("action", powerGestureAppliedFor);
+            o.put("targetChanged", powerGestureTargetChanged);
+            o.put("enabled", origGestureEnabled == null ? "" : origGestureEnabled);
+            o.put("target", origGestureTarget == null ? "" : origGestureTarget);
+            o.put("cameraDisabled",
+                    origCameraGestureDisabled == null ? "" : origCameraGestureDisabled);
+            o.put("lockscreenWallet",
+                    origLockscreenShowWallet == null ? "" : origLockscreenShowWallet);
+            try (FileOutputStream out = new FileOutputStream(POWER_ORIG_FILE)) {
+                out.write(o.toString().getBytes("UTF-8"));
+            }
+        } catch (Exception e) {
+            log("power gesture originals not saved: " + e.getMessage());
+        }
+    }
+
+    /** A previous instance died (crash, Shizuku restart, reboot) with the
+     *  gesture still suppressed: take over its originals instead of
+     *  reading back our own suppressed values. */
+    private synchronized void loadPowerOriginals() {
+        File f = new File(POWER_ORIG_FILE);
+        if (!f.exists()) return;
+        try (FileInputStream in = new FileInputStream(f)) {
+            byte[] b = new byte[(int) Math.min(f.length(), 8192)];
+            int n = in.read(b);
+            JSONObject o = new JSONObject(new String(b, 0, Math.max(n, 0), "UTF-8"));
+            powerGestureAppliedFor = o.optString("action", "camera");
+            powerGestureTargetChanged = o.optBoolean("targetChanged", false);
+            origGestureEnabled = o.optString("enabled", "");
+            origGestureTarget = o.optString("target", "");
+            origCameraGestureDisabled = o.optString("cameraDisabled", "");
+            origLockscreenShowWallet = o.optString("lockscreenWallet", "");
+            log("power gesture originals restored from previous run: enabled="
+                    + origGestureEnabled + " target=" + origGestureTarget
+                    + " lockscreenWallet=" + origLockscreenShowWallet);
+        } catch (Exception e) {
+            log("power gesture originals unreadable: " + e.getMessage());
+        }
     }
 
     private synchronized void restorePowerDoubleGesture() {
@@ -1209,12 +1754,42 @@ public class KeyService extends IKeyService.Stub {
             powerGestureTargetChanged = false;
         }
         powerGestureAppliedFor = null;
+        new File(POWER_ORIG_FILE).delete();
         log("power_double system gesture restored");
     }
 
     // ---------- trigger dispatch & foreground app exclusion ----------
 
+    /** Package of the front task. A direct binder call (~1 ms) instead of
+     *  spawning dumpsys (hundreds of ms, which every trigger paid when an
+     *  excluded app was set, and the wallet guard paid per check). */
     private String foregroundPackage() {
+        if (!fastFgBroken) {
+            try {
+                Object am = amService;
+                Method gt = getTasksMethod;
+                if (am == null || gt == null) {
+                    am = Class.forName("android.app.ActivityManager")
+                            .getMethod("getService").invoke(null);
+                    gt = am.getClass().getMethod("getTasks", int.class);
+                    amService = am;
+                    getTasksMethod = gt;
+                }
+                java.util.List<?> tasks = (java.util.List<?>) gt.invoke(am, 1);
+                if (tasks != null && !tasks.isEmpty()) {
+                    Object info = tasks.get(0);
+                    Object top = info.getClass().getField("topActivity").get(info);
+                    if (top instanceof android.content.ComponentName) {
+                        return ((android.content.ComponentName) top).getPackageName();
+                    }
+                }
+                throw new IllegalStateException("no task info");
+            } catch (Throwable t) {
+                fastFgBroken = true;
+                Throwable c = t.getCause() != null ? t.getCause() : t;
+                log("fast foreground lookup unavailable (dumpsys fallback): " + c);
+            }
+        }
         String out = shell("dumpsys activity activities | grep -E 'topResumedActivity=|mResumedActivity=' | head -n 1");
         int start = out.indexOf('{');
         int slash = out.indexOf('/', start + 1);
@@ -1227,12 +1802,26 @@ public class KeyService extends IKeyService.Stub {
     }
 
     private void fireTrigger(String triggerId) {
+        final long queuedAt = SystemClock.elapsedRealtime();
         try {
-            dispatcher.execute(() -> doFire(triggerId));
+            dispatcher.execute(() -> doFire(triggerId, queuedAt));
         } catch (RejectedExecutionException ignored) {}
     }
 
-    private void doFire(String triggerId) {
+    private void notifyApp(String triggerId, boolean handled) {
+        IActionCallback cb = callback;
+        if (cb != null) {
+            try {
+                cb.onTrigger(triggerId, handled);
+            } catch (RemoteException e) {
+                log("app callback failed: " + e);
+            }
+        } else if (!handled) {
+            log("no app callback; action dropped: " + triggerId);
+        }
+    }
+
+    private void doFire(String triggerId, long queuedAt) {
         String action = actions.optString(triggerId, "none");
         if ("none".equals(action)) return;
         if (pocketNear && !triggerId.startsWith("nav_")) {
@@ -1263,66 +1852,227 @@ public class KeyService extends IKeyService.Stub {
             }
         }
         log("trigger " + triggerId + " -> " + action);
+        if ("camera".equals(action)) {
+            // Haptic first (oneway call, the app vibrates in parallel),
+            // then launch from here: no hop through the app.
+            notifyApp(triggerId, true);
+            boolean powerDouble = "power_double".equals(triggerId);
+            if (powerDouble) startWalletGuard();
+            launchCamera();
+            log("camera launched "
+                    + (SystemClock.elapsedRealtime() - queuedAt) + "ms after trigger");
+            return;
+        }
         boolean handled = false;
         if ("cts".equals(action)) handled = fireCts();
         else if ("gemini".equals(action)) handled = fireGemini();
-        else if ("camera".equals(action)) {
-            boolean powerDouble = "power_double".equals(triggerId);
-            if (powerDouble) {
-                // ColorOS's own quick-service path launches the
-                // wallet despite the AOSP gesture being off. Kill it
-                // BEFORE launching the camera (we fire on the second
-                // DOWN, ahead of the system gesture), then keep
-                // killing it blindly for a short window: checking the
-                // foreground first (dumpsys) was too slow and let it
-                // flash in front.
-                shell("am force-stop com.finshell.wallet");
-            }
-            // Launch from here instead of round-tripping to the app:
-            // every hop is time the system wallet gesture can win.
-            shell("am start -a android.media.action.STILL_IMAGE_CAMERA"
-                    + " || input keyevent 27");
-            handled = true;
-            if (powerDouble) {
-                for (long d : new long[]{80, 200, 450, 800}) {
-                    timer.schedule(() -> {
-                        Thread t = new Thread(this::guardWallet,
-                                "ck-wallet-guard");
-                        t.setDaemon(true);
-                        t.start();
-                    }, d, TimeUnit.MILLISECONDS);
-                }
-            }
-        }
-        IActionCallback cb = callback;
-        if (cb != null) {
-            try {
-                cb.onTrigger(triggerId, handled);
-            } catch (RemoteException e) {
-                log("app callback failed: " + e);
-            }
-        } else if (!handled) {
-            log("no app callback; action dropped: " + triggerId);
-        }
+        notifyApp(triggerId, handled);
     }
 
-    private void guardWallet() {
-        // Blind force-stop first (no dumpsys round-trip before the
-        // kill), then only relaunch the camera if a wallet actually
-        // made it to the foreground.
-        shell("am force-stop com.finshell.wallet");
-        String fg = foregroundPackage();
-        String lower = fg.toLowerCase(Locale.US);
-        if (lower.contains("wallet")
-                || "com.google.android.apps.nbu.paisa.user".equals(lower)) {
-            log("wallet raced to foreground (" + fg
-                    + "); force-stop + camera to front");
-            if (fg.matches("[A-Za-z0-9._]+")
-                    && !"com.finshell.wallet".equals(fg)) {
-                shell("am force-stop " + fg);
-            }
-            shell("am start -a android.media.action.STILL_IMAGE_CAMERA");
+    private boolean cameraActionAssigned() {
+        JSONObject a = actions;
+        java.util.Iterator<String> it = a.keys();
+        while (it.hasNext()) {
+            if ("camera".equals(a.optString(it.next(), ""))) return true;
         }
+        return false;
+    }
+
+    /** Resolve the camera activity once (and load the reflection used to
+     *  start it), so a press does no lookup work. */
+    private void prepareCameraLaunchAsync() {
+        if (cameraComponent != null || cameraResolving) return;
+        cameraResolving = true;
+        Thread t = new Thread(() -> {
+            try {
+                cameraComponent = resolveCamera();
+                log("camera activity: " + (cameraComponent != null
+                        ? cameraComponent.flattenToShortString()
+                        : "unresolved (implicit intent)"));
+                if (!directStartBroken) {
+                    try { startActivityMethod(); } catch (Throwable e) {
+                        directStartBroken = true;
+                        log("direct start unavailable (am start fallback): " + e);
+                    }
+                }
+            } finally {
+                cameraResolving = false;
+            }
+        }, "ck-camera-resolve");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private android.content.ComponentName resolveCamera() {
+        String base = "cmd package resolve-activity --brief -a " + STILL_IMAGE_CAMERA
+                + " -c android.intent.category.DEFAULT";
+        android.content.ComponentName cn = parseResolved(shell(base));
+        if (cn != null && !isChooser(cn)) return cn;
+        // Several camera apps and no default: the implicit intent would
+        // show a chooser. Use the stock OPLUS camera explicitly.
+        for (String pkg : new String[]{"com.oplus.camera", "com.oppo.camera"}) {
+            android.content.ComponentName c = parseResolved(shell(base + " -p " + pkg));
+            if (c != null && !isChooser(c)) return c;
+        }
+        return null;
+    }
+
+    private static boolean isChooser(android.content.ComponentName cn) {
+        String c = cn.getClassName();
+        return "android".equals(cn.getPackageName())
+                || c.contains("Resolver") || c.contains("Chooser");
+    }
+
+    private static android.content.ComponentName parseResolved(String out) {
+        if (out == null) return null;
+        String[] lines = out.trim().split("\n");
+        for (int i = lines.length - 1; i >= 0; i--) {
+            String l = lines[i].trim();
+            if (l.matches("[A-Za-z0-9._]+/[A-Za-z0-9._$]+")) {
+                return android.content.ComponentName.unflattenFromString(l);
+            }
+        }
+        return null;
+    }
+
+    private Method startActivityMethod() throws Exception {
+        Method m = startAsUser;
+        if (m != null) return m;
+        Object svc;
+        try {
+            svc = Class.forName("android.app.ActivityTaskManager")
+                    .getMethod("getService").invoke(null);
+        } catch (Throwable t) {
+            svc = Class.forName("android.app.ActivityManager")
+                    .getMethod("getService").invoke(null);
+        }
+        for (Method c : svc.getClass().getMethods()) {
+            if (!c.getName().equals("startActivityAsUser")) continue;
+            int ints = 0;
+            boolean hasIntent = false;
+            for (Class<?> p : c.getParameterTypes()) {
+                if (p == int.class) ints++;
+                if (p == android.content.Intent.class) hasIntent = true;
+            }
+            if (hasIntent && ints == 3) {
+                atmService = svc;
+                startAsUser = c;
+                return c;
+            }
+        }
+        throw new NoSuchMethodException("startActivityAsUser");
+    }
+
+    /** IActivityTaskManager.startActivityAsUser as the shell package --
+     *  what `am start` ends up calling, minus spawning sh + am. */
+    private int startActivityDirect(android.content.Intent intent) throws Exception {
+        Method m = startActivityMethod();
+        Class<?>[] pt = m.getParameterTypes();
+        Object[] args = new Object[pt.length];
+        int strings = 0, ints = 0;
+        int[] intValues = {-1 /*requestCode*/, 0 /*flags*/, -2 /*USER_CURRENT*/};
+        for (int i = 0; i < pt.length; i++) {
+            Class<?> p = pt[i];
+            if (p == android.content.Intent.class) args[i] = intent;
+            else if (p == String.class) args[i] = strings++ == 0 ? "com.android.shell" : null;
+            else if (p == int.class) args[i] = intValues[ints++];
+            else if (p == boolean.class) args[i] = Boolean.FALSE;
+            else if (p == long.class) args[i] = 0L;
+            else args[i] = null;
+        }
+        Object r = m.invoke(atmService, args);
+        return r instanceof Integer ? (Integer) r : 0;
+    }
+
+    private void launchCamera() {
+        android.content.ComponentName cn = cameraComponent;
+        if (!directStartBroken) {
+            try {
+                android.content.Intent i = new android.content.Intent(STILL_IMAGE_CAMERA);
+                if (cn != null) i.setComponent(cn);
+                i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                int r = startActivityDirect(i);
+                // START_SUCCESS / RETURN_INTENT / TASK_TO_FRONT / DELIVERED_TO_TOP
+                if (r >= 0 && r <= 3) {
+                    if (cn == null) prepareCameraLaunchAsync();
+                    return;
+                }
+                log("direct camera start returned " + r + "; am start fallback");
+                if (cn != null) cameraComponent = null; // re-resolve next time
+            } catch (Throwable t) {
+                directStartBroken = true;
+                Throwable c = t.getCause() != null ? t.getCause() : t;
+                log("direct camera start failed (am start from now on): " + c);
+            }
+        }
+        String explicit = cn != null
+                && cn.flattenToShortString().matches("[A-Za-z0-9._$/]+")
+                ? " -n '" + cn.flattenToShortString() + "'" : "";
+        shell("am start -a " + STILL_IMAGE_CAMERA + explicit
+                + (explicit.isEmpty() ? "" : " || am start -a " + STILL_IMAGE_CAMERA)
+                + " || input keyevent 27");
+        if (cameraComponent == null) prepareCameraLaunchAsync();
+    }
+
+    private static boolean isWalletPkg(String pkg) {
+        String lower = pkg.toLowerCase(Locale.US);
+        return lower.contains("wallet")
+                || "com.google.android.apps.nbu.paisa.user".equals(lower);
+    }
+
+    /** /proc scan (no process spawn). Shell can read other cmdlines. */
+    private static boolean processRunning(String pkg) {
+        String[] pids = new File("/proc").list();
+        if (pids == null) return false;
+        byte[] b = new byte[128];
+        for (String pid : pids) {
+            if (pid.isEmpty() || !Character.isDigit(pid.charAt(0))) continue;
+            try (FileInputStream in = new FileInputStream("/proc/" + pid + "/cmdline")) {
+                int n = in.read(b);
+                if (n < pkg.length()) continue;
+                String s = new String(b, 0, n, "UTF-8");
+                if (s.startsWith(pkg)
+                        && (n == pkg.length() || b[pkg.length()] == 0
+                            || b[pkg.length()] == ':')) {
+                    return true;
+                }
+            } catch (Exception ignored) {}
+        }
+        return false;
+    }
+
+    /** power_double -> camera: ColorOS's quick-service path may still open
+     *  a wallet. Watch for ~1.5 s and only act on a wallet that this
+     *  double press brought up: one in front (force-stop + camera back to
+     *  front) or a wallet process that was not running before. A wallet
+     *  idling in the background (cards, NFC) is no longer force-stopped
+     *  on every double press. One thread, cheap checks. */
+    private void startWalletGuard() {
+        Thread t = new Thread(() -> {
+            boolean wasRunning = processRunning(WALLET_PKG);
+            boolean killed = false;
+            long end = SystemClock.elapsedRealtime() + 1500;
+            int round = 0;
+            while (alive && SystemClock.elapsedRealtime() < end) {
+                String fg = foregroundPackage();
+                if (!fg.isEmpty() && isWalletPkg(fg)) {
+                    log("wallet raced to foreground (" + fg
+                            + "); force-stop + camera to front");
+                    if (fg.matches("[A-Za-z0-9._]+")) shell("am force-stop " + fg);
+                    launchCamera();
+                    killed = true;
+                } else if (!wasRunning && !killed && round % 4 == 0
+                        && processRunning(WALLET_PKG)) {
+                    log("wallet process started by the double press; force-stop");
+                    shell("am force-stop " + WALLET_PKG);
+                    killed = true;
+                }
+                round++;
+                try { Thread.sleep(40); } catch (InterruptedException e) { return; }
+            }
+        }, "ck-wallet-guard");
+        t.setDaemon(true);
+        t.start();
     }
 
     // ---------- Circle to Search / Gemini (voiceinteraction) ----------

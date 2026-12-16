@@ -1,16 +1,39 @@
 package com.kabukabu.colorkeys;
 
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.service.quicksettings.Tile;
 import android.service.quicksettings.TileService;
 
 /** ColorOS Control Center / Quick Settings tile for toggling ColorKeys. */
 public class ColorKeysTileService extends TileService {
 
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private boolean listening = false;
+    private final Runnable resync = this::syncTile;
+
     @Override
     public void onStartListening() {
         super.onStartListening();
+        listening = true;
         syncTile();
+    }
+
+    @Override
+    public void onStopListening() {
+        // A delayed refresh must not touch the tile after the panel
+        // closed or the service was unbound.
+        listening = false;
+        handler.removeCallbacks(resync);
+        super.onStopListening();
+    }
+
+    @Override
+    public void onDestroy() {
+        listening = false;
+        handler.removeCallbacks(resync);
+        super.onDestroy();
     }
 
     @Override
@@ -22,11 +45,12 @@ public class ColorKeysTileService extends TileService {
             WatchService.send(this, WatchService.ACTION_START);
         }
         syncTile();
-        new android.os.Handler(android.os.Looper.getMainLooper())
-                .postDelayed(this::syncTile, 600);
+        handler.removeCallbacks(resync);
+        handler.postDelayed(resync, 600);
     }
 
     private void syncTile() {
+        if (!listening) return;
         Tile tile = getQsTile();
         if (tile == null) return;
         boolean on = WatchService.running || WatchService.waiting;
@@ -34,6 +58,6 @@ public class ColorKeysTileService extends TileService {
         if (Build.VERSION.SDK_INT >= 29) {
             tile.setSubtitle(on ? WatchService.message : "停止中");
         }
-        tile.updateTile();
+        try { tile.updateTile(); } catch (RuntimeException ignored) {}
     }
 }
