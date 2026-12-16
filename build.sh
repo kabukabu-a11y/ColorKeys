@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Manual build (no Gradle / no GitHub): aapt2 + aidl + javac + d8 + zipalign + apksigner.
+set -euo pipefail
+cd "$(dirname "$0")"
+export PATH="$HOME/workspace/tools/jdk/bin:$PATH"
+BT="$HOME/workspace/tools/android-sdk/android-15"
+ANDROID_JAR="$HOME/workspace/gboard-glass/sdk/android-35/android.jar"
+OUT=build
+rm -rf "$OUT"
+mkdir -p "$OUT"/{gen,classes,dex,deps}
+
+# dependency classes
+for aar in deps/*.aar; do
+  name=$(basename "$aar" .aar)
+  mkdir -p "$OUT/deps/$name"
+  (cd "$OUT/deps/$name" && unzip -oq "../../../$aar" classes.jar)
+done
+DEPS_CP="$OUT/deps/shizuku-api/classes.jar:$OUT/deps/shizuku-provider/classes.jar:$OUT/deps/liquidglass/classes.jar"
+
+# AIDL
+"$BT/aidl" -Iapp/src/main/aidl -o"$OUT/gen" \
+  app/src/main/aidl/com/kabukabu/colorkeys/IActionCallback.aidl
+"$BT/aidl" -Iapp/src/main/aidl -o"$OUT/gen" \
+  app/src/main/aidl/com/kabukabu/colorkeys/IKeyService.aidl
+
+# resources
+"$BT/aapt2" compile --dir app/src/main/res -o "$OUT/res.zip"
+"$BT/aapt2" link -I "$ANDROID_JAR" \
+  --manifest app/src/main/AndroidManifest.xml \
+  --java "$OUT/gen" \
+  --version-code 2 --version-name 0.1.1 \
+  -o "$OUT/unsigned.apk" "$OUT/res.zip"
+
+# The liquidglass AAR references com.qmdeve.liquidglass.R$raw but ships no
+# R class (Gradle normally generates it). Without this the app dies with
+# NoClassDefFoundError as soon as the glass pill binds. Generate it with
+# the resource id aapt2 just assigned to the copied shader.
+RAW_ID=$(grep -o 'liquidglass_effect=0x[0-9a-fA-F]*' \
+  "$OUT/gen/com/kabukabu/colorkeys/R.java" | cut -d= -f2)
+test -n "$RAW_ID"
+mkdir -p "$OUT/gen/com/qmdeve/liquidglass"
+cat > "$OUT/gen/com/qmdeve/liquidglass/R.java" <<EOF
+package com.qmdeve.liquidglass;
+public final class R {
+    public static final class raw {
+        public static final int liquidglass_effect = $RAW_ID;
+    }
+}
+EOF
+
+# compile
+find app/src/main/java "$OUT/gen" -name '*.java' > "$OUT/sources.txt"
+javac -g:none -source 8 -target 8 -encoding UTF-8 \
+  -cp "$ANDROID_JAR:$DEPS_CP" \
+  -d "$OUT/classes" @"$OUT/sources.txt"
+
+# dex (app classes + dependency jars)
+(cd "$OUT/classes" && jar cf ../app-classes.jar .)
+"$BT/d8" --lib "$ANDROID_JAR" --min-api 26 --output "$OUT/dex" \
+  "$OUT/app-classes.jar" \
+  "$OUT/deps/shizuku-api/classes.jar" \
+  "$OUT/deps/shizuku-provider/classes.jar" \
+  "$OUT/deps/liquidglass/classes.jar"
+
+# package
+cp "$OUT/unsigned.apk" "$OUT/app.apk"
+(cd "$OUT/dex" && zip -q ../app.apk classes.dex)
+"$BT/zipalign" -f 4 "$OUT/app.apk" "$OUT/aligned.apk"
+
+# sign with a local key (created once, kept out of the project/repo;
+# password lives in a file outside the project tree)
+KS="$HOME/workspace/coloros-keys-signing.jks"
+PASS_FILE="$HOME/workspace/coloros-keys-signing.pass"
+if [ ! -f "$PASS_FILE" ]; then
+  head -c 24 /dev/urandom | base64 | tr -d '\n' > "$PASS_FILE"
+  chmod 600 "$PASS_FILE"
+fi
+KS_PASS=$(cat "$PASS_FILE")
+if [ ! -f "$KS" ]; then
+  keytool -genkeypair -keystore "$KS" -alias colorkeys -keyalg EC -groupname secp256r1 \
+    -validity 10950 -storepass "$KS_PASS" -keypass "$KS_PASS" \
+    -dname "CN=ColorKeys" >/dev/null 2>&1
+fi
+mkdir -p "$HOME/workspace/your_files"
+"$BT/apksigner" sign --ks "$KS" --ks-key-alias colorkeys \
+  --ks-pass "pass:$KS_PASS" --key-pass "pass:$KS_PASS" \
+  --out "$HOME/workspace/your_files/ColorKeys-0.1.1.apk" "$OUT/aligned.apk"
+"$BT/apksigner" verify --print-certs "$HOME/workspace/your_files/ColorKeys-0.1.1.apk" | head -3
+ls -la "$HOME/workspace/your_files/ColorKeys-0.1.1.apk"

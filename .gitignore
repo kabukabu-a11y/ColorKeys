@@ -1,0 +1,4 @@
+build/
+*.jks
+*.pass
+local.properties
