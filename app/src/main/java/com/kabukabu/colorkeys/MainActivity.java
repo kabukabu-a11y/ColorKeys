@@ -70,6 +70,29 @@ public class MainActivity extends Activity {
     private boolean navSpringRunning = false, navDragging = false, navInit = false;
     private ScrollView mainScroll;
     private final Handler handler = new Handler(Looper.getMainLooper());
+    private boolean startAfterGrant = false;
+    // The Shizuku binder arrives asynchronously via ShizukuProvider; without
+    // these listeners the UI kept saying "停止" even after it arrived, and a
+    // granted permission never led anywhere until "開始" was pressed again.
+    private final Shizuku.OnBinderReceivedListener binderReceived = () -> {
+        handler.post(this::render);
+    };
+    private final Shizuku.OnBinderDeadListener binderDead = () -> {
+        handler.post(this::render);
+    };
+    private final Shizuku.OnRequestPermissionResultListener permissionResult =
+            (requestCode, grantResult) -> handler.post(() -> {
+                if (grantResult == PackageManager.PERMISSION_GRANTED) {
+                    toast("Shizuku許可済み");
+                    if (startAfterGrant && !WatchService.running) {
+                        WatchService.send(this, WatchService.ACTION_START);
+                    }
+                } else {
+                    toast("Shizukuの許可が拒否された");
+                }
+                startAfterGrant = false;
+                render();
+            });
     private final Runnable refreshTick = new Runnable() {
         @Override public void run() {
             render();
@@ -280,6 +303,11 @@ public class MainActivity extends Activity {
 
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        try {
+            Shizuku.addBinderReceivedListenerSticky(binderReceived);
+            Shizuku.addBinderDeadListener(binderDead);
+            Shizuku.addRequestPermissionResultListener(permissionResult);
+        } catch (Throwable ignored) {}
         prefs = Config.prefs(this);
         pal = palette();
 
@@ -349,6 +377,15 @@ public class MainActivity extends Activity {
     @Override protected void onPause() {
         super.onPause();
         handler.removeCallbacks(refreshTick);
+    }
+
+    @Override protected void onDestroy() {
+        try {
+            Shizuku.removeBinderReceivedListener(binderReceived);
+            Shizuku.removeBinderDeadListener(binderDead);
+            Shizuku.removeRequestPermissionResultListener(permissionResult);
+        } catch (Throwable ignored) {}
+        super.onDestroy();
     }
 
     // ---- floating glass pill nav (MEMC / Hiraku mechanics) ----
@@ -1275,26 +1312,31 @@ public class MainActivity extends Activity {
     private void toggleRunning() {
         if (WatchService.running) {
             WatchService.send(this, WatchService.ACTION_STOP);
+        } else if (shizukuUp() && !shizukuGranted()) {
+            // Permission dialog only works while the binder is up; the
+            // result listener starts the service once granted.
+            startAfterGrant = true;
+            try { Shizuku.requestPermission(1); } catch (Throwable t) {
+                startAfterGrant = false;
+                toast("Shizukuの許可を出せなかった: " + t.getMessage());
+            }
         } else {
-            if (!shizukuUp()) {
-                toast("Shizukuが起動してない。先にShizukuを起動してね");
-                return;
-            }
-            if (!shizukuGranted()) {
-                Shizuku.requestPermission(1);
-                toast("Shizukuの許可を出したら、もう一度「開始」を押してね");
-                return;
-            }
+            // Binder not received yet is not proof Shizuku is stopped: it
+            // arrives asynchronously. Start anyway; WatchService waits up
+            // to 60s for it and reports if it never comes.
             WatchService.send(this, WatchService.ACTION_START);
+            if (!shizukuUp()) toast("Shizukuの検知を待っている…（起動してなければ先に起動してね）");
         }
         handler.postDelayed(this::render, 400);
     }
 
     private void grantShizuku() {
         if (!shizukuUp()) {
-            toast("Shizukuが起動してない。先にShizukuを起動してね");
+            toast("Shizukuを検知できていない。Shizukuを起動してからもう一度押してね");
         } else if (!shizukuGranted()) {
-            Shizuku.requestPermission(1);
+            try { Shizuku.requestPermission(1); } catch (Throwable t) {
+                toast("Shizukuの許可を出せなかった: " + t.getMessage());
+            }
         } else {
             toast("許可済み");
         }
@@ -1321,7 +1363,16 @@ public class MainActivity extends Activity {
         if (heroTitle == null) return;
         boolean running = WatchService.running;
         heroTitle.setText(running ? "稼働中" : "停止中");
-        String shizuku = shizukuUp() ? "Shizuku: 起動中" : "Shizuku: 停止";
+        String shizuku;
+        if (shizukuUp()) {
+            String extra = "";
+            try {
+                extra = "（v" + Shizuku.getVersion() + " uid=" + Shizuku.getUid() + "）";
+            } catch (Throwable ignored) {}
+            shizuku = "Shizuku: 検知済み" + extra;
+        } else {
+            shizuku = "Shizuku: 未検知";
+        }
         String last = WatchService.lastTrigger.isEmpty()
                 ? "" : "\n最後のトリガー: " + WatchService.lastTrigger;
         heroSub.setText(WatchService.message + "\n" + shizuku + last);

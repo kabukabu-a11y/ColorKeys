@@ -10,6 +10,12 @@
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.FLASHLIGHT" />
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+    <!-- ShizukuProvider asks the Shizuku manager for the binder; without
+         this the manager is invisible to us on Android 11+ package
+         visibility rules and the binder may never arrive. -->
+    <queries>
+        <package android:name="moe.shizuku.privileged.api" />
+    </queries>
     <application
         android:label="ColorKeys"
         android:icon="@mipmap/ic_launcher"
