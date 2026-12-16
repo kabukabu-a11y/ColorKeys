@@ -1740,7 +1740,7 @@ public class MainActivity extends Activity {
         if (learnedCodesLabel != null) {
             learnedCodesLabel.setText("現在のキーコード：アクション="
                     + prefs.getInt("codeSnap", 735)
-                    + " / カメラ=" + prefs.getInt("codeCamera", 212));
+                    + " / カメラ=" + Config.codeCamera(this));
         }
         if (setupStatus != null) {
             PowerManager pm = getSystemService(PowerManager.class);

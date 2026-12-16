@@ -232,7 +232,7 @@ public class WatchService extends Service {
         @Override public void onLearned(String target, int code) {
             handler.post(() -> {
                 int other = "snap".equals(target)
-                        ? Config.prefs(WatchService.this).getInt("codeCamera", 212)
+                        ? Config.codeCamera(WatchService.this)
                         : Config.prefs(WatchService.this).getInt("codeSnap", 735);
                 if (code == 114 || code == 115 || code == 116 || code == other) {
                     Toast.makeText(WatchService.this,
@@ -621,15 +621,13 @@ public class WatchService extends Service {
         switch (action) {
             case "none": break;
             case "camera": {
-                if (service != null) {
-                    shell("am start -a " + MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA
-                            + " || input keyevent 27");
-                } else {
-                    Intent i = new Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA);
-                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    try { startActivity(i); } catch (Exception e) {
-                        Toast.makeText(this, "カメラを開けなかった", Toast.LENGTH_LONG).show();
-                    }
+                launchCamera();
+                if ("power_double".equals(triggerId)) {
+                    // The system double-press gesture is suppressed in
+                    // KeyService, but if a wallet still races to the
+                    // foreground, pull the camera back in front of it.
+                    handler.postDelayed(this::guardWalletForeground, 700);
+                    handler.postDelayed(this::guardWalletForeground, 1500);
                 }
                 break;
             }
@@ -700,6 +698,50 @@ public class WatchService extends Service {
                 }).start();
                 break;
         }
+    }
+
+    private void launchCamera() {
+        if (service != null) {
+            shell("am start -a " + MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA
+                    + " || input keyevent 27");
+        } else {
+            Intent i = new Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            try { startActivity(i); } catch (Exception e) {
+                Toast.makeText(this, "カメラを開けなかった", Toast.LENGTH_LONG).show();
+            }
+        }
+    }
+
+    private void guardWalletForeground() {
+        IKeyService s = service;
+        if (s == null) return;
+        new Thread(() -> {
+            try {
+                String out = s.shell("dumpsys activity activities"
+                        + " | grep -E 'topResumedActivity=|mResumedActivity='"
+                        + " | head -n 1");
+                String pkg = parseForegroundPackage(out);
+                String lower = pkg.toLowerCase(java.util.Locale.US);
+                if (lower.contains("wallet")
+                        || "com.google.android.apps.nbu.paisa.user".equals(lower)) {
+                    s.shell("am start -a "
+                            + MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA);
+                }
+            } catch (RemoteException ignored) {}
+        }).start();
+    }
+
+    private static String parseForegroundPackage(String out) {
+        if (out == null) return "";
+        int start = out.indexOf('{');
+        int slash = out.indexOf('/', start + 1);
+        if (start >= 0 && slash > start) {
+            String inner = out.substring(start + 1, slash).trim();
+            int sp = inner.lastIndexOf(' ');
+            return sp >= 0 ? inner.substring(sp + 1) : inner;
+        }
+        return "";
     }
 
     private void cycleSoundMode() {

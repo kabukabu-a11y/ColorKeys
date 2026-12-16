@@ -56,7 +56,7 @@ public class KeyService extends IKeyService.Stub {
 
     // config (pushed from the app)
     private volatile int codeSnap = 735;
-    private volatile int codeCamera = 212;
+    private volatile int codeCamera = 722;
     private volatile int navHoldMs = 350;
     private volatile int longMs = 500;
     private volatile int doubleMs = 350;
@@ -65,6 +65,21 @@ public class KeyService extends IKeyService.Stub {
     private volatile Set<String> excludedPkgs = Collections.emptySet();
     private volatile JSONObject actions = new JSONObject();
     private final Map<String, Long> lastFiredAt = new HashMap<>();
+
+    // System double-press-power gesture (ColorOS/Android: camera or wallet).
+    // While power_double is assigned here, that system gesture must not also
+    // fire -- e.g. power_double=camera used to open the wallet on top of /
+    // instead of the camera. We disable it via the AOSP secure settings and
+    // restore the originals when unassigned or when this service stops.
+    // Keys (GestureLauncherService):
+    //   double_tap_power_button_gesture_enabled  1=on, 0=off
+    //   double_tap_power_button_gesture          0=camera, 1=wallet
+    //   camera_double_tap_power_gesture_disabled legacy disable flag
+    private String powerGestureAppliedFor = null; // action, null = not applied
+    private boolean powerGestureTargetChanged = false;
+    private String origGestureEnabled = null;
+    private String origGestureTarget = null;
+    private String origCameraGestureDisabled = null;
 
     private final ScheduledExecutorService timer =
             Executors.newSingleThreadScheduledExecutor(r -> {
@@ -126,6 +141,7 @@ public class KeyService extends IKeyService.Stub {
                 excludedPkgs = Collections.unmodifiableSet(set);
             }
             if (o.has("actions")) actions = o.getJSONObject("actions");
+            syncPowerDoubleGesture();
             log("configure snap=" + codeSnap + " camera=" + codeCamera
                     + " navHold=" + navHoldMs + "ms excluded=" + excludedPkgs.size());
         } catch (Exception e) {
@@ -146,6 +162,13 @@ public class KeyService extends IKeyService.Stub {
           .append(" screenOn=").append(screenInteractive).append('\n');
         sb.append("devices:\n").append(devicesInfo).append('\n');
         sb.append("かこって検索: ").append(lastCts).append('\n');
+        sb.append("codes: snap=").append(codeSnap)
+          .append(" camera=").append(codeCamera).append('\n');
+        sb.append("power_double system gesture: ")
+          .append(powerGestureAppliedFor == null
+                  ? "not suppressed"
+                  : "suppressed for action=" + powerGestureAppliedFor)
+          .append('\n');
         sb.append("--- recent ---\n");
         synchronized (diag) {
             for (String s : diag) sb.append(s).append('\n');
@@ -215,6 +238,7 @@ public class KeyService extends IKeyService.Stub {
     }
 
     @Override public void destroy() {
+        restorePowerDoubleGesture();
         alive = false;
         timer.shutdownNow();
         dispatcher.shutdownNow();
@@ -624,6 +648,82 @@ public class KeyService extends IKeyService.Stub {
             if (!alive) break;
             try { Thread.sleep(3000); } catch (InterruptedException e) { return; }
         }
+    }
+
+    // ---------- system double-press-power gesture suppression ----------
+
+    private String getSecure(String key) {
+        String v = shell("settings get secure " + key);
+        return v == null ? "" : v.trim();
+    }
+
+    private void putSecure(String key, String value) {
+        shell("settings put secure " + key + " " + value);
+        // Some OEM builds (OriginOS confirmed) silently ignore
+        // `settings put`; writing through the settings provider as well
+        // makes the value stick there too. Harmless where put works.
+        shell("content insert --uri content://settings/secure"
+                + " --bind name:s:" + key + " --bind value:s:" + value
+                + " >/dev/null 2>&1");
+    }
+
+    private void restoreSecure(String key, String orig) {
+        if (orig == null || orig.isEmpty() || "null".equals(orig)) {
+            shell("settings delete secure " + key);
+        } else {
+            putSecure(key, orig);
+        }
+    }
+
+    private synchronized void syncPowerDoubleGesture() {
+        String action = actions.optString("power_double", "none");
+        if ("none".equals(action)) {
+            restorePowerDoubleGestureLocked();
+            return;
+        }
+        if (action.equals(powerGestureAppliedFor)) return;
+        if (powerGestureAppliedFor == null) {
+            origGestureEnabled = getSecure("double_tap_power_button_gesture_enabled");
+            origGestureTarget = getSecure("double_tap_power_button_gesture");
+            origCameraGestureDisabled =
+                    getSecure("camera_double_tap_power_gesture_disabled");
+            log("power gesture originals: enabled=" + origGestureEnabled
+                    + " target=" + origGestureTarget
+                    + " cameraDisabled=" + origCameraGestureDisabled);
+        }
+        // Disable the system gesture so only ColorKeys handles the
+        // double press (no wallet/camera popping up from the system).
+        putSecure("double_tap_power_button_gesture_enabled", "0");
+        putSecure("camera_double_tap_power_gesture_disabled", "1");
+        if ("camera".equals(action)) {
+            // Belt and braces: if this build ignores the disable flags
+            // and still runs the system gesture, its target must be the
+            // camera (0), never the wallet (1).
+            putSecure("double_tap_power_button_gesture", "0");
+            powerGestureTargetChanged = true;
+        } else if (powerGestureTargetChanged) {
+            restoreSecure("double_tap_power_button_gesture", origGestureTarget);
+            powerGestureTargetChanged = false;
+        }
+        powerGestureAppliedFor = action;
+        log("power_double system gesture suppressed (action=" + action + ")");
+    }
+
+    private synchronized void restorePowerDoubleGesture() {
+        restorePowerDoubleGestureLocked();
+    }
+
+    private void restorePowerDoubleGestureLocked() {
+        if (powerGestureAppliedFor == null) return;
+        restoreSecure("double_tap_power_button_gesture_enabled", origGestureEnabled);
+        restoreSecure("camera_double_tap_power_gesture_disabled",
+                origCameraGestureDisabled);
+        if (powerGestureTargetChanged) {
+            restoreSecure("double_tap_power_button_gesture", origGestureTarget);
+            powerGestureTargetChanged = false;
+        }
+        powerGestureAppliedFor = null;
+        log("power_double system gesture restored");
     }
 
     // ---------- trigger dispatch & foreground app exclusion ----------

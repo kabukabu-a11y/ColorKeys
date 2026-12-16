@@ -16,6 +16,23 @@ final class Config {
         return c.getSharedPreferences("colorkeys", Context.MODE_PRIVATE);
     }
 
+    static final int DEFAULT_CODE_SNAP = 735;
+    // Quick Button / camera-control key code on the target device
+    // (verified on device; the old placeholder 212 never fired).
+    static final int DEFAULT_CODE_CAMERA = 722;
+
+    static int codeCamera(Context c) {
+        SharedPreferences p = prefs(c);
+        int v = p.getInt("codeCamera", DEFAULT_CODE_CAMERA);
+        if (v == 212) {
+            // 212 was an unverified placeholder shipped up to v0.3.2;
+            // migrate stored copies to the real code.
+            v = DEFAULT_CODE_CAMERA;
+            p.edit().putInt("codeCamera", v).apply();
+        }
+        return v;
+    }
+
     // Trigger ids, in UI order. Each entry: {id, label, category}
     static final String[][] TRIGGERS = {
         {"nav_hold", "ナビバー長押し", "nav"},
@@ -208,8 +225,8 @@ final class Config {
         SharedPreferences p = prefs(c);
         try {
             JSONObject o = new JSONObject();
-            o.put("codeSnap", p.getInt("codeSnap", 735));
-            o.put("codeCamera", p.getInt("codeCamera", 212));
+            o.put("codeSnap", p.getInt("codeSnap", DEFAULT_CODE_SNAP));
+            o.put("codeCamera", codeCamera(c));
             o.put("navHoldMs", p.getInt("navHoldMs", 350));
             o.put("longMs", p.getInt("longMs", 500));
             o.put("doubleMs", p.getInt("doubleMs", 350));
