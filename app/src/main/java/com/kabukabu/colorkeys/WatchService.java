@@ -23,7 +23,16 @@ import android.hardware.camera2.CameraAccessException;
 import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraManager;
 import android.hardware.display.DisplayManager;
+import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothDevice;
+import android.bluetooth.BluetoothManager;
+import android.bluetooth.BluetoothProfile;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.media.AudioManager;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.os.BatteryManager;
 import android.os.Build;
@@ -85,6 +94,11 @@ public class WatchService extends Service {
     // Display rotation & screen state sync
     private DisplayManager displayManager;
     private BroadcastReceiver screenReceiver;
+    private final java.util.Set<String> btConnectedAddrs =
+            java.util.Collections.synchronizedSet(new java.util.HashSet<>());
+    private ConnectivityManager.NetworkCallback wifiCallback;
+    private final java.util.Map<String, Integer> torchLevel =
+            new java.util.HashMap<>();
 
     private static final long SHIZUKU_WAIT_MS = 60000;
     private static final long REBIND_DELAY_MS = 2000;
@@ -171,7 +185,7 @@ public class WatchService extends Service {
     static Shizuku.UserServiceArgs args(String pkg) {
         return new Shizuku.UserServiceArgs(
                 new ComponentName(pkg, KeyService.class.getName()))
-                .daemon(false).processNameSuffix("keys").debuggable(false).version(5);
+                .daemon(false).processNameSuffix("keys").debuggable(false).version(6);
     }
 
     static boolean shizukuReady() {
@@ -366,9 +380,11 @@ public class WatchService extends Service {
         final boolean fCharging = isCharging();
         KeyguardManager kg = getSystemService(KeyguardManager.class);
         final boolean fLocked = kg != null && kg.isKeyguardLocked();
+        final boolean fBt = isBluetoothConnected();
+        final boolean fWifi = isWifiConnected();
         binderRun(() -> {
             try {
-                s.setDisplayState(fRot, fOn, near, fCharging, fLocked);
+                s.setDisplayState(fRot, fOn, near, fCharging, fLocked, fBt, fWifi);
             } catch (RemoteException ignored) {}
         });
     }
@@ -389,6 +405,39 @@ public class WatchService extends Service {
         return kg != null && kg.isKeyguardLocked();
     }
 
+    private boolean isBluetoothConnected() {
+        if (!btConnectedAddrs.isEmpty()) return true;
+        try {
+            BluetoothManager bm = getSystemService(BluetoothManager.class);
+            BluetoothAdapter adapter = bm != null ? bm.getAdapter() : null;
+            if (adapter == null || !adapter.isEnabled()) return false;
+            // 4 = HID_HOST (no public constant in this SDK stub)
+            int[] profiles = {BluetoothProfile.HEADSET, BluetoothProfile.A2DP,
+                    4, BluetoothProfile.GATT};
+            for (int profile : profiles) {
+                try {
+                    if (adapter.getProfileConnectionState(profile)
+                            == BluetoothProfile.STATE_CONNECTED) return true;
+                } catch (Throwable ignored) {}
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    private boolean isWifiConnected() {
+        try {
+            ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+            if (cm == null) return false;
+            Network net = cm.getActiveNetwork();
+            if (net == null) return false;
+            NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+            return caps != null
+                    && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
     @Override public void onCreate() {
         super.onCreate();
         I18n.init(this);
@@ -402,6 +451,21 @@ public class WatchService extends Service {
         }
         screenReceiver = new BroadcastReceiver() {
             @Override public void onReceive(Context context, Intent intent) {
+                String a = intent != null ? intent.getAction() : null;
+                if (BluetoothDevice.ACTION_ACL_CONNECTED.equals(a)
+                        || BluetoothDevice.ACTION_ACL_DISCONNECTED.equals(a)) {
+                    try {
+                        BluetoothDevice dev = intent.getParcelableExtra(
+                                BluetoothDevice.EXTRA_DEVICE);
+                        if (dev != null) {
+                            if (BluetoothDevice.ACTION_ACL_CONNECTED.equals(a)) {
+                                btConnectedAddrs.add(dev.getAddress());
+                            } else {
+                                btConnectedAddrs.remove(dev.getAddress());
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                }
                 pushDisplayState();
             }
         };
@@ -411,6 +475,26 @@ public class WatchService extends Service {
         filter.addAction(Intent.ACTION_USER_PRESENT);
         filter.addAction(Intent.ACTION_POWER_CONNECTED);
         filter.addAction(Intent.ACTION_POWER_DISCONNECTED);
+        filter.addAction(BluetoothDevice.ACTION_ACL_CONNECTED);
+        filter.addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED);
+        try {
+            ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+            if (cm != null) {
+                wifiCallback = new ConnectivityManager.NetworkCallback() {
+                    @Override public void onAvailable(Network network) {
+                        pushDisplayState();
+                    }
+                    @Override public void onLost(Network network) {
+                        pushDisplayState();
+                    }
+                    @Override public void onCapabilitiesChanged(
+                            Network network, NetworkCapabilities caps) {
+                        pushDisplayState();
+                    }
+                };
+                cm.registerDefaultNetworkCallback(wifiCallback);
+            }
+        } catch (Throwable ignored) {}
         if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(screenReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
         } else {
@@ -445,6 +529,13 @@ public class WatchService extends Service {
         }
         if (screenReceiver != null) {
             try { unregisterReceiver(screenReceiver); } catch (Throwable ignored) {}
+        }
+        if (wifiCallback != null) {
+            try {
+                ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+                if (cm != null) cm.unregisterNetworkCallback(wifiCallback);
+            } catch (Throwable ignored) {}
+            wifiCallback = null;
         }
         try {
             Shizuku.removeBinderReceivedListener(binderReceived);
@@ -730,6 +821,20 @@ public class WatchService extends Service {
             case "intent": openIntentUri(triggerId); break;
             case "shortcut": openShortcut(triggerId); break;
             case "lock": shell("input keyevent 223"); break;
+            case "wallet": launchPackage("com.google.android.apps.walletnfcrel",
+                    I18n.t("Googleウォレットが見つからない")); break;
+            case "lens": launchPackage("com.google.ar.lens",
+                    I18n.t("Googleレンズが見つからない")); break;
+            case "app_split": launchAppWindowed(triggerId, 3); break;
+            case "app_freeform": launchAppWindowed(triggerId, 5); break;
+            case "keep_awake": toggleKeepAwake(); break;
+            case "nfc_toggle": toggleNfc(); break;
+            case "hotspot_toggle": toggleHotspot(); break;
+            case "camera_video": launchCameraMode(true); break;
+            case "camera_selfie": launchCameraMode(false); break;
+            case "paste_clipboard": pasteClipboard(); break;
+            case "torch_strength": cycleTorchStrength(); break;
+            case "macro": runMacro(triggerId); break;
             case "app": {
                 String pkg = Config.appPkg(this, triggerId);
                 Intent i = pkg.isEmpty() ? null
@@ -783,6 +888,278 @@ public class WatchService extends Service {
         }
     }
 
+
+
+    private void launchPackage(String pkg, String missingMsg) {
+        Intent i = getPackageManager().getLaunchIntentForPackage(pkg);
+        if (i == null) {
+            Toast.makeText(this, missingMsg, Toast.LENGTH_LONG).show();
+            diagLog("launchPackage missing: " + pkg);
+            return;
+        }
+        ComponentName cn = i.getComponent();
+        // Shell start is preferred: it also works while the keyguard is
+        // up (the app may still require unlocking to show contents).
+        if (service != null && cn != null
+                && cn.flattenToString().matches("[A-Za-z0-9._$/]+")) {
+            shell("am start -n '" + cn.flattenToString() + "'"
+                    + " -a android.intent.action.MAIN"
+                    + " -c android.intent.category.LAUNCHER -f 0x10200000");
+            diagLog("launchPackage " + pkg + " via shell"
+                    + (keyguardLocked() ? " (locked)" : ""));
+            return;
+        }
+        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        try { startActivity(i); } catch (Exception e) {
+            Toast.makeText(this, missingMsg, Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /** Split-screen (mode 3) / freeform (mode 5) launch via shell
+     *  `am start --windowing-mode`. Unverified on ColorOS: if the
+     *  command errors, fall back to a normal launch and log it. */
+    private void launchAppWindowed(String triggerId, int mode) {
+        String pkg = Config.appPkg(this, triggerId);
+        Intent i = pkg.isEmpty() ? null
+                : getPackageManager().getLaunchIntentForPackage(pkg);
+        ComponentName cn = i != null ? i.getComponent() : null;
+        if (cn == null) {
+            Toast.makeText(this, I18n.t("指定アプリが開けない（未選択か削除済み）"),
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (service == null) {
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            try { startActivity(i); } catch (Exception ignored) {}
+            diagLog("windowed launch mode=" + mode
+                    + " fell back (no shell): " + pkg);
+            return;
+        }
+        new Thread(() -> {
+            String comp = cn.flattenToString();
+            String cmd = "am start --windowing-mode " + mode
+                    + (mode == 3 ? " --activity-launch-adjacent" : "")
+                    + " -n '" + comp + "' -a android.intent.action.MAIN"
+                    + " -c android.intent.category.LAUNCHER -f 0x10200000";
+            String out = shellSync(cmd);
+            boolean bad = out == null || out.contains("Error")
+                    || out.contains("Exception") || out.contains("Unknown option");
+            diagLog("windowed launch mode=" + mode + " pkg=" + pkg
+                    + " out=" + out + (bad ? " -> fallback" : ""));
+            if (bad) {
+                shellSync("am start -n '" + comp + "'"
+                        + " -a android.intent.action.MAIN"
+                        + " -c android.intent.category.LAUNCHER -f 0x10200000");
+            }
+        }).start();
+    }
+
+    private void toggleKeepAwake() {
+        boolean on = Config.prefs(this).getBoolean("keepAwakeOn", false);
+        if (service == null) {
+            Toast.makeText(this, I18n.t("Shizukuに接続していない"),
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+        new Thread(() -> {
+            if (!on) {
+                String cur = shellSync("settings get system screen_off_timeout");
+                int orig = 30000;
+                try { orig = Integer.parseInt(cur.trim()); } catch (Exception ignored) {}
+                Config.prefs(this).edit()
+                        .putInt("keepAwakeOrigTimeout", orig)
+                        .putBoolean("keepAwakeOn", true).apply();
+                shellSync("settings put system screen_off_timeout 2147483647");
+                diagLog("keep_awake on (orig timeout=" + orig + ")");
+                toastAsync(I18n.t("画面常時点灯 ON"));
+            } else {
+                int orig = Config.prefs(this).getInt("keepAwakeOrigTimeout", 30000);
+                if (orig <= 0 || orig == Integer.MAX_VALUE) orig = 30000;
+                shellSync("settings put system screen_off_timeout " + orig);
+                Config.prefs(this).edit().putBoolean("keepAwakeOn", false).apply();
+                diagLog("keep_awake off (timeout restored=" + orig + ")");
+                toastAsync(I18n.t("画面常時点灯 OFF"));
+            }
+        }).start();
+    }
+
+    private void toggleNfc() {
+        if (service == null) {
+            Toast.makeText(this, I18n.t("Shizukuに接続していない"),
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+        new Thread(() -> {
+            boolean on = "1".equals(shellSync("settings get global nfc_on"));
+            String out = shellSync("cmd nfc " + (on ? "disable" : "enable"));
+            if (out == null || out.toLowerCase(java.util.Locale.US).contains("error")
+                    || out.contains("Exception")
+                    || out.toLowerCase(java.util.Locale.US).contains("unknown")) {
+                out = shellSync("svc nfc " + (on ? "disable" : "enable"));
+            }
+            String after = shellSync("settings get global nfc_on");
+            boolean ok = on ? !"1".equals(after) : "1".equals(after);
+            diagLog("nfc_toggle " + (on ? "on->off" : "off->on")
+                    + " out=" + out + " after=" + after);
+            toastAsync(ok ? ("NFC " + (on ? "OFF" : "ON"))
+                    : I18n.t("NFC の切替に失敗"));
+        }).start();
+    }
+
+    private void toggleHotspot() {
+        if (service == null) {
+            Toast.makeText(this, I18n.t("Shizukuに接続していない"),
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+        new Thread(() -> {
+            String status = shellSync("cmd wifi status");
+            String low = status == null ? ""
+                    : status.toLowerCase(java.util.Locale.US);
+            boolean on = low.contains("soft ap") && low.contains("enabled")
+                    || "1".equals(shellSync("settings get global wifi_ap_on"));
+            String out = shellSync("cmd connectivity tether "
+                    + (on ? "stop" : "start"));
+            if (out == null || out.toLowerCase(java.util.Locale.US).contains("error")
+                    || out.contains("Exception")
+                    || out.toLowerCase(java.util.Locale.US).contains("unknown")) {
+                // stop-softap only stops; starting needs a saved config,
+                // which start-softap without arguments may reuse on
+                // some builds. Never create an open network ourselves.
+                out = shellSync(on ? "cmd wifi stop-softap"
+                        : "cmd wifi start-softap");
+            }
+            diagLog("hotspot_toggle " + (on ? "on->off" : "off->on")
+                    + " out=" + out);
+            boolean ok = out != null
+                    && !out.toLowerCase(java.util.Locale.US).contains("error")
+                    && !out.contains("Exception")
+                    && !out.toLowerCase(java.util.Locale.US).contains("unknown");
+            toastAsync(ok ? (I18n.t("テザリング ") + (on ? "OFF" : "ON"))
+                    : I18n.t("テザリングの切替に失敗"));
+        }).start();
+    }
+
+    private void launchCameraMode(boolean video) {
+        boolean secure = keyguardLocked();
+        String act = video
+                ? (secure ? "android.media.action.VIDEO_CAPTURE_SECURE"
+                        : MediaStore.ACTION_VIDEO_CAPTURE)
+                : (secure ? MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA_SECURE
+                        : MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA);
+        if (service != null) {
+            String extra = video ? ""
+                    : " --ei android.intent.extras.CAMERA_FACING 1"
+                            + " --ez android.intent.extra.USE_FRONT_CAMERA true";
+            shell("am start -a " + act + extra
+                    + " || am start -a " + (video
+                            ? MediaStore.ACTION_VIDEO_CAPTURE
+                            : MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA)
+                    + extra);
+            diagLog("camera_mode " + (video ? "video" : "selfie")
+                    + " secure=" + secure);
+        } else {
+            Intent i = new Intent(act);
+            if (!video) {
+                i.putExtra("android.intent.extras.CAMERA_FACING", 1);
+                i.putExtra("android.intent.extra.USE_FRONT_CAMERA", true);
+            }
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            try { startActivity(i); } catch (Exception e) {
+                Toast.makeText(this, I18n.t("カメラを開けなかった"),
+                        Toast.LENGTH_LONG).show();
+            }
+        }
+    }
+
+    /** Paste via KEYCODE_PASTE: the focused app inserts the clipboard
+     *  itself, so Japanese / long text survive (unlike `input text`).
+     *  Needs a focused text field; reading the clipboard from the
+     *  background is restricted, so we never inspect its contents. */
+    private void pasteClipboard() {
+        if (!shell("input keyevent 279")) {
+            Toast.makeText(this, I18n.t("Shizukuに接続していない"),
+                    Toast.LENGTH_SHORT).show();
+            diagLog("paste_clipboard: no shell");
+            return;
+        }
+        diagLog("paste_clipboard: KEYCODE_PASTE sent"
+                + " (needs a focused text field)");
+    }
+
+    private void cycleTorchStrength() {
+        CameraManager cm = getSystemService(CameraManager.class);
+        if (cm == null) return;
+        if (Build.VERSION.SDK_INT < 33) {
+            Toast.makeText(this, I18n.t("この端末は懐中電灯の明るさ調整に未対応"),
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+        try {
+            for (String id : cm.getCameraIdList()) {
+                CameraCharacteristics cc = cm.getCameraCharacteristics(id);
+                if (!Boolean.TRUE.equals(
+                        cc.get(CameraCharacteristics.FLASH_INFO_AVAILABLE))) {
+                    continue;
+                }
+                Integer facing = cc.get(CameraCharacteristics.LENS_FACING);
+                if (facing != null
+                        && facing != CameraCharacteristics.LENS_FACING_BACK) {
+                    continue;
+                }
+                Integer max = cc.get(CameraCharacteristics
+                        .FLASH_INFO_STRENGTH_MAXIMUM_LEVEL);
+                if (max == null || max <= 1) {
+                    Toast.makeText(this,
+                            I18n.t("この端末は懐中電灯の明るさ調整に未対応"),
+                            Toast.LENGTH_SHORT).show();
+                    diagLog("torch_strength unsupported max=" + max);
+                    return;
+                }
+                boolean on = Boolean.TRUE.equals(torchState.get(id));
+                int cur = on ? torchLevel.getOrDefault(id, max) : 0;
+                int[] levels = {Math.max(1, max / 3),
+                        Math.max(1, (max * 2) / 3), max};
+                int next = levels[0];
+                for (int lv : levels) {
+                    if (lv > cur) { next = lv; break; }
+                }
+                cm.turnOnTorchWithStrengthLevel(id, next);
+                torchState.put(id, true);
+                torchLevel.put(id, next);
+                diagLog("torch_strength level=" + next + "/" + max);
+                toastAsync(I18n.t("懐中電灯の明るさ ") + next + "/" + max);
+                return;
+            }
+            Toast.makeText(this, I18n.t("この端末は懐中電灯の明るさ調整に未対応"),
+                    Toast.LENGTH_SHORT).show();
+        } catch (CameraAccessException | RuntimeException e) {
+            Toast.makeText(this, I18n.t("ライトを切り替えられない（カメラ使用中など）"),
+                    Toast.LENGTH_SHORT).show();
+            diagLog("torch_strength failed: " + e);
+        }
+    }
+
+    /** Up to 3 actions in sequence with per-step delays. Steps run
+     *  through execute(), so parameter actions share this trigger's
+     *  app/url/shell parameters. */
+    private void runMacro(String triggerId) {
+        String[][] steps = Config.macroSteps(this, triggerId);
+        if (steps.length == 0) {
+            Toast.makeText(this, I18n.t("マクロが未設定だよ"),
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+        diagLog("macro " + triggerId + " steps=" + steps.length);
+        long at = 0;
+        for (String[] step : steps) {
+            final String act = step[0];
+            handler.postDelayed(() -> execute(triggerId, act), at);
+            int delay = 0;
+            try { delay = Integer.parseInt(step[1]); } catch (Exception ignored) {}
+            at += delay;
+        }
+    }
 
     private void shellOrToast(String cmd) {
         if (!shell(cmd)) {

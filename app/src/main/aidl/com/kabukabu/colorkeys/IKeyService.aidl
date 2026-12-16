@@ -9,7 +9,8 @@ interface IKeyService {
     boolean triggerGemini() = 6;
     String shell(String cmd) = 7;
     void setDisplayState(int rotation, boolean screenOn, boolean pocketNear,
-            boolean charging, boolean keyguardLocked) = 8;
+            boolean charging, boolean keyguardLocked,
+            boolean bluetoothConnected, boolean wifiConnected) = 8;
     void log(String msg) = 9;
     // Send a media key to the named package's media session (shell side).
     // Returns "ok:session" / "ok:cmd" when delivered shell-side, otherwise

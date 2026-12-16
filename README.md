@@ -6,7 +6,9 @@ action button (Snap Key), camera control (Quick Button, including slide
 and half press), volume keys, and key chords can each be assigned actions
 such as Circle to Search, Gemini, camera, flashlight, screen recording,
 Wi-Fi/Bluetooth toggles, shell commands, and more. Assignments can also
-change per app and per context (landscape / screen off / charging).
+change per app and per context (landscape / screen off / time range /
+Bluetooth / Wi-Fi / charging), and macros can run up to 3 actions in
+sequence.
 The UI is available in Japanese and English (Settings → Language).
 
 > **Note:** This is a pre-release and may contain many bugs.
@@ -115,6 +117,33 @@ ColorOS向けのShizukuアプリ。ナビバー長押し・2回押し、電源�
   効いていなかったため、shell側で対象アプリのメディアセッションへ
   直接送る経路に変更（失敗時はキー名指定のcmd dispatch→従来送信の
   順にフォールバック、経路は診断ログに出る）。
+- v0.4.4: 要望対応＋機能追加。
+  - Googleウォレットを開くアクション（ロック中はshell起動を試みる。
+    中身の表示にはロック解除が必要な場合がある）。
+  - カメラ起動の計測：診断ログに
+    `camera timing ... pressToLaunch/judgement/queue/preLaunch/launchCall/total` を出す。
+    単押しのみ割り当て時は従来通り押下即発動、起動先コンポーネントは
+    キャッシュ済み、ウォレット見張りは別スレッドで起動を遅らせない。
+  - マクロ：トリガーごとに最大3アクション＋間の遅延（0/300/1000ms）。
+    指定アプリ・URL・シェル等のパラメータはトリガー側設定を共用。
+    既存の単一アクション設定はそのまま使える。
+  - 状況別割り当てに「時刻帯（開始–終了、日跨ぎ可、開始=終了は終日）」
+    「Bluetooth接続中」「Wi-Fi接続中」を追加。優先順位は
+    アプリ別 ＞ 画面OFF ＞ 横向き ＞ 時刻帯 ＞ Bluetooth接続中 ＞
+    Wi-Fi接続中 ＞ 充電中 ＞ 既定。SSID指定は未対応（接続有無のみ）。
+    Bluetooth接続判定は実機未検証。
+  - 指定アプリを分割画面／フローティング（freeform）で開くアクション
+    （`am start --windowing-mode`、失敗時は通常起動にフォールバック＋
+    診断ログ）。ColorOSで効くかは実機未検証。
+  - 画面常時点灯切替（screen_off_timeoutを最大化／元の値へ復元、
+    状態はトーストと設定タブに表示）、NFCオン/オフ、
+    テザリングオン/オフ（cmd系、失敗時トースト＋診断。実機未検証）。
+  - カメラを動画モード／自撮り（前面）で開く、Googleレンズ／QRスキャナ。
+    前面指定extraが効くかはカメラアプリ次第で実機未検証。
+  - クリップボード貼り付け（KEYCODE_PASTE送信。前面にテキスト欄の
+    フォーカスが必要。日本語・長文も前面アプリが挿入するので壊れない）。
+  - 懐中電灯の明るさ切替（torch strength対応端末のみ、段階切替。
+    非対応端末はトースト表示）。
 
 ## クレジット / ライセンス
 

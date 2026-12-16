@@ -104,6 +104,18 @@ final class Config {
         {"shell_cmd", "シェルコマンドを実行"},
         {"intent", "Intent URIを開く"},
         {"shortcut", "アプリのショートカットを開く"},
+        {"wallet", "Googleウォレットを開く"},
+        {"app_split", "指定アプリを分割画面で開く"},
+        {"app_freeform", "指定アプリをフローティングで開く"},
+        {"keep_awake", "画面常時点灯 切替"},
+        {"nfc_toggle", "NFC オン/オフ"},
+        {"hotspot_toggle", "テザリング（Wi-Fiホットスポット）オン/オフ"},
+        {"camera_video", "カメラを動画モードで開く"},
+        {"camera_selfie", "カメラを自撮り（前面）で開く"},
+        {"lens", "Googleレンズ / QRスキャナを開く"},
+        {"paste_clipboard", "クリップボードを貼り付け"},
+        {"torch_strength", "懐中電灯の明るさを切替"},
+        {"macro", "マクロ（最大3アクション連続実行）"},
     };
 
     static final String[] HAPTIC_STYLES = {
@@ -171,16 +183,20 @@ final class Config {
 
     // ---- per-app / per-context action overrides (v0.4.0) ----
     // appOverrides:     {"<pkg>": {"<trigger>": "<action>"}}
-    // contextOverrides: {"landscape"|"screen_off"|"charging":
+    // contextOverrides: {"landscape"|"screen_off"|"charging"|
+    //                    "time_range"|"bluetooth"|"wifi":
     //                    {"<trigger>": "<action>"}}
     // A missing entry means "follow the default"; an explicit "none"
     // disables the trigger in that app/context. Resolution order is
-    // app > screen_off > landscape > charging > default and happens
-    // shell-side in KeyService.doFire.
+    // app > screen_off > landscape > time_range > bluetooth > wifi
+    // > charging > default and happens shell-side in KeyService.doFire.
     static final String[][] CONTEXTS = {
         {"landscape", "横向きのとき"},
         {"screen_off", "画面OFFのとき"},
         {"charging", "充電中のとき"},
+        {"time_range", "時刻帯のとき"},
+        {"bluetooth", "Bluetooth接続中のとき"},
+        {"wifi", "Wi-Fi接続中のとき"},
     };
 
     static boolean isTrigger(String id) {
@@ -251,6 +267,82 @@ final class Config {
         }
     }
 
+    // ---- macros (v0.4.4) ----
+    // macro_<trigger>: {"steps":[{"a":"<action>","d":<delayMsAfter>}]}
+    // Up to 3 steps; a step action is never "macro" itself. Parameter
+    // actions (app/url/shell/...) share the trigger's own parameters.
+    static final int[] MACRO_DELAYS = {0, 300, 1000};
+
+    /** Returns up to 3 {action, delayMsAfter} pairs (possibly empty). */
+    static String[][] macroSteps(Context c, String trigger) {
+        return parseMacro(prefs(c).getString("macro_" + trigger, ""));
+    }
+
+    static String[][] parseMacro(String raw) {
+        java.util.List<String[]> out = new java.util.ArrayList<>();
+        if (raw == null || raw.isEmpty()) return new String[0][];
+        try {
+            JSONArray steps = new JSONObject(raw).optJSONArray("steps");
+            if (steps == null) return new String[0][];
+            for (int i = 0; i < steps.length() && out.size() < 3; i++) {
+                JSONObject st = steps.optJSONObject(i);
+                if (st == null) continue;
+                String a = st.optString("a", "none");
+                if (!isAction(a) || "macro".equals(a) || "none".equals(a)) continue;
+                int d = st.optInt("d", 0);
+                int best = 0;
+                for (int cand : MACRO_DELAYS) {
+                    if (Math.abs(cand - d) < Math.abs(best - d)) best = cand;
+                }
+                out.add(new String[]{a, String.valueOf(best)});
+            }
+        } catch (Exception ignored) {}
+        return out.toArray(new String[0][]);
+    }
+
+    static void setMacroSteps(Context c, String trigger, String[][] steps) {
+        try {
+            JSONObject root = new JSONObject();
+            JSONArray arr = new JSONArray();
+            for (String[] st : steps) {
+                if (st == null || st.length < 2) continue;
+                JSONObject o = new JSONObject();
+                o.put("a", st[0]);
+                o.put("d", Integer.parseInt(st[1]));
+                arr.put(o);
+            }
+            root.put("steps", arr);
+            prefs(c).edit().putString("macro_" + trigger, root.toString()).apply();
+        } catch (Exception ignored) {}
+    }
+
+    private static String sanitizeMacro(Object v) {
+        if (!(v instanceof String)) return null;
+        String[][] steps = parseMacro((String) v);
+        try {
+            JSONObject root = new JSONObject();
+            JSONArray arr = new JSONArray();
+            for (String[] st : steps) {
+                JSONObject o = new JSONObject();
+                o.put("a", st[0]);
+                o.put("d", Integer.parseInt(st[1]));
+                arr.put(o);
+            }
+            root.put("steps", arr);
+            return root.toString();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    static int timeStartMin(Context c) {
+        return prefs(c).getInt("contextTimeStartMin", 22 * 60);
+    }
+
+    static int timeEndMin(Context c) {
+        return prefs(c).getInt("contextTimeEndMin", 7 * 60);
+    }
+
     static Set<String> excludedPackages(Context c) {
         String raw = prefs(c).getString("excludedPkgs", "[]");
         if (raw == null || raw.isEmpty()) return Collections.emptySet();
@@ -305,6 +397,10 @@ final class Config {
                 return ("system".equals(v) || "ja".equals(v) || "en".equals(v)) ? v : null;
             case "mediaTargetPkg":
             case "mediaTargetLabel": return v instanceof String ? v : null;
+            case "contextTimeStartMin":
+            case "contextTimeEndMin": return clampNum(v, 0, 1439);
+            case "keepAwakeOn": return v instanceof Boolean ? v : null;
+            case "keepAwakeOrigTimeout": return clampNum(v, 0, Integer.MAX_VALUE);
             case "appOverrides": return sanitizeOverrides(v, true);
             case "contextOverrides": return sanitizeOverrides(v, false);
             case "excludedPkgs": {
@@ -328,6 +424,7 @@ final class Config {
             if (key.equals("action_" + t[0])) {
                 return (v instanceof String && isAction((String) v)) ? v : null;
             }
+            if (key.equals("macro_" + t[0])) return sanitizeMacro(v);
             if (key.equals("appPkg_" + t[0])
                     || key.equals("appLabel_" + t[0])
                     || key.equals("url_" + t[0])
@@ -414,6 +511,20 @@ final class Config {
             // trigger's on/off switch always wins shell-side.
             o.put("appOverrides", stripDisabled(c, "appOverrides"));
             o.put("contextOverrides", stripDisabled(c, "contextOverrides"));
+            o.put("timeStartMin", timeStartMin(c));
+            o.put("timeEndMin", timeEndMin(c));
+            // Macro step actions per trigger, so the shell side knows
+            // e.g. that a macro contains "camera" (grab / wallet guard).
+            JSONObject macros = new JSONObject();
+            for (String[] t : TRIGGERS) {
+                if (!enabled(c, t[0])) continue;
+                String[][] steps = macroSteps(c, t[0]);
+                if (steps.length == 0) continue;
+                JSONArray arr = new JSONArray();
+                for (String[] st : steps) arr.put(st[0]);
+                macros.put(t[0], arr);
+            }
+            o.put("macros", macros);
             return o.toString();
         } catch (Exception e) {
             return "{}";

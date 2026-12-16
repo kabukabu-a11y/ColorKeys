@@ -3,6 +3,7 @@ package com.kabukabu.colorkeys;
 import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.TimePickerDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
@@ -74,6 +75,7 @@ public class MainActivity extends Activity {
     private LinearLayout appOverridesBox, contextOverridesBox;
     private TextView mediaTargetLabel;
     private Button toggleBtn, pauseBtn;
+    private Button timeRangeButton;
     private int currentTab = 0;
     private View navIndicator;
     private List<TextView> navLabels = new ArrayList<>();
@@ -921,9 +923,23 @@ public class MainActivity extends Activity {
 
     private String actionButtonText(String triggerId) {
         String action = Config.action(this, triggerId);
-        if ("app".equals(action)) {
+        if ("app".equals(action) || "app_split".equals(action)
+                || "app_freeform".equals(action)) {
             String label = Config.appLabel(this, triggerId);
-            return label.isEmpty() ? I18n.t("指定アプリ（未選択）") : I18n.t("アプリ：") + label;
+            String prefix = "app_split".equals(action) ? I18n.t("分割：")
+                    : "app_freeform".equals(action) ? I18n.t("フローティング：")
+                    : I18n.t("アプリ：");
+            return label.isEmpty() ? I18n.t("指定アプリ（未選択）") : prefix + label;
+        }
+        if ("macro".equals(action)) {
+            String[][] steps = Config.macroSteps(this, triggerId);
+            if (steps.length == 0) return I18n.t("マクロ（未設定）");
+            StringBuilder sb = new StringBuilder(I18n.t("マクロ："));
+            for (int i = 0; i < steps.length; i++) {
+                if (i > 0) sb.append(" → ");
+                sb.append(Config.actionLabel(steps[i][0]));
+            }
+            return sb.toString();
         }
         if ("url".equals(action)) {
             String u = Config.triggerUrl(this, triggerId);
@@ -1012,8 +1028,13 @@ public class MainActivity extends Activity {
         pick.setOnClickListener(v -> pickAction(id, pick));
         pick.setOnLongClickListener(v -> {
             String curAct = Config.action(this, id);
-            if ("app".equals(curAct)) {
-                pickAppForTrigger(id, pick);
+            if ("app".equals(curAct) || "app_split".equals(curAct)
+                    || "app_freeform".equals(curAct)) {
+                pickAppForTrigger(id, pick, curAct);
+                return true;
+            }
+            if ("macro".equals(curAct)) {
+                editMacro(id, pick);
                 return true;
             }
             if ("url".equals(curAct)) {
@@ -1076,7 +1097,26 @@ public class MainActivity extends Activity {
                 || "shell_cmd".equals(action) || "zoom_in".equals(action)
                 || "zoom_out".equals(action)
                 || "brightness_up".equals(action)
-                || "brightness_down".equals(action);
+                || "brightness_down".equals(action)
+                || "keep_awake".equals(action) || "nfc_toggle".equals(action)
+                || "hotspot_toggle".equals(action)
+                || "paste_clipboard".equals(action)
+                || "camera_video".equals(action)
+                || "camera_selfie".equals(action);
+        if ("macro".equals(action)) {
+            for (String[] step : Config.macroSteps(this, triggerId)) {
+                String a = step[0];
+                if ("cts".equals(a) || "gemini".equals(a) || "shell_cmd".equals(a)
+                        || "screenshot".equals(a) || "home".equals(a)
+                        || "recents".equals(a) || "notifications".equals(a)
+                        || "qs".equals(a) || "lock".equals(a)
+                        || "keep_awake".equals(a) || "nfc_toggle".equals(a)
+                        || "hotspot_toggle".equals(a)
+                        || "paste_clipboard".equals(a)) {
+                    needsShell = true;
+                }
+            }
+        }
         if (needsShell && WatchService.service == null) {
             toast(I18n.t("このアクションのテストは、先に開始してShizukuに接続してね"));
             return;
@@ -1109,8 +1149,13 @@ public class MainActivity extends Activity {
                 .setSingleChoiceItems(labels, checked, (d, which) -> {
                     String action = Config.ACTIONS[which][0];
                     d.dismiss();
-                    if ("app".equals(action)) {
-                        pickAppForTrigger(triggerId, pick);
+                    if ("app".equals(action) || "app_split".equals(action)
+                            || "app_freeform".equals(action)) {
+                        pickAppForTrigger(triggerId, pick, action);
+                        return;
+                    }
+                    if ("macro".equals(action)) {
+                        editMacro(triggerId, pick);
                         return;
                     }
                     if ("url".equals(action)) {
@@ -1130,11 +1175,11 @@ public class MainActivity extends Activity {
                 .show();
     }
 
-    private void pickAppForTrigger(String triggerId, Button pick) {
+    private void pickAppForTrigger(String triggerId, Button pick, String action) {
         pickAppDialog(Config.triggerLabel(triggerId) + I18n.t(" で開くアプリ"),
                 Config.appPkg(this, triggerId), (pkg, label) -> {
                     prefs.edit()
-                            .putString("action_" + triggerId, "app")
+                            .putString("action_" + triggerId, action)
                             .putString("appPkg_" + triggerId, pkg)
                             .putString("appLabel_" + triggerId, label)
                             .apply();
@@ -1224,6 +1269,129 @@ public class MainActivity extends Activity {
                     rebuildActiveShortcuts();
                     WatchService.push(this);
                     toast(I18n.t("設定した"));
+                })
+                .setNegativeButton(I18n.t("キャンセル"), null)
+                .show();
+    }
+
+
+    private String timeRangeLabel() {
+        int start = Config.timeStartMin(this);
+        int end = Config.timeEndMin(this);
+        return I18n.t("時刻帯を設定（")
+                + String.format(java.util.Locale.US, "%02d:%02d", start / 60, start % 60)
+                + "–"
+                + String.format(java.util.Locale.US, "%02d:%02d", end / 60, end % 60)
+                + I18n.t("）");
+    }
+
+    private void pickTimeRange() {
+        int start = Config.timeStartMin(this);
+        new TimePickerDialog(this, (view, hour, minute) -> {
+            prefs.edit().putInt("contextTimeStartMin", hour * 60 + minute).apply();
+            int end = Config.timeEndMin(this);
+            new TimePickerDialog(this, (view2, hour2, minute2) -> {
+                prefs.edit().putInt("contextTimeEndMin", hour2 * 60 + minute2).apply();
+                if (timeRangeButton != null) {
+                    timeRangeButton.setText(timeRangeLabel());
+                }
+                WatchService.push(this);
+                toast(I18n.t("時刻帯を設定した"));
+            }, end / 60, end % 60, true).show();
+        }, start / 60, start % 60, true).show();
+    }
+
+    /** Macro editor: up to 3 steps, each with a delay after it
+     *  (0 / 300 / 1000 ms). Step actions cannot themselves be macros. */
+    private void editMacro(String triggerId, Button pick) {
+        String[][] cur = Config.macroSteps(this, triggerId);
+        final String[] stepAction = {"none", "none", "none"};
+        final int[] stepDelay = {0, 0, 0};
+        for (int i = 0; i < cur.length && i < 3; i++) {
+            stepAction[i] = cur[i][0];
+            try { stepDelay[i] = Integer.parseInt(cur[i][1]); }
+            catch (Exception ignored) {}
+        }
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(12), dp(20), dp(4));
+        box.addView(label(
+                I18n.t("最大3アクションを順に実行する。指定アプリ・URL・シェル等のパラメータはこのトリガーの設定を共用するよ。"),
+                12.5f, true));
+        final Button[] stepBtns = new Button[3];
+        final Button[] delayBtns = new Button[3];
+        for (int i = 0; i < 3; i++) {
+            final int idx = i;
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            Button step = new Button(this);
+            step.setAllCaps(false);
+            step.setTextSize(13.5f);
+            step.setText((idx + 1) + ". " + Config.actionLabel(stepAction[idx]));
+            step.setOnClickListener(v -> {
+                java.util.List<String> ids = new ArrayList<>();
+                java.util.List<String> labels = new ArrayList<>();
+                for (String[] a : Config.ACTIONS) {
+                    if ("macro".equals(a[0])) continue;
+                    ids.add(a[0]);
+                    labels.add(I18n.t(a[1]));
+                }
+                new AlertDialog.Builder(this)
+                        .setTitle(I18n.t("マクロのステップ") + (idx + 1))
+                        .setItems(labels.toArray(new String[0]), (d, which) -> {
+                            stepAction[idx] = ids.get(which);
+                            step.setText((idx + 1) + ". "
+                                    + Config.actionLabel(stepAction[idx]));
+                        })
+                        .setNegativeButton(I18n.t("キャンセル"), null)
+                        .show();
+            });
+            row.addView(step, new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            Button delay = new Button(this);
+            delay.setAllCaps(false);
+            delay.setTextSize(13f);
+            delay.setText(stepDelay[idx] + "ms");
+            delay.setOnClickListener(v -> {
+                int[] opts = Config.MACRO_DELAYS;
+                int next = opts[0];
+                for (int j = 0; j < opts.length; j++) {
+                    if (opts[j] == stepDelay[idx]) {
+                        next = opts[(j + 1) % opts.length];
+                        break;
+                    }
+                }
+                stepDelay[idx] = next;
+                delay.setText(next + "ms");
+            });
+            row.addView(delay);
+            stepBtns[i] = step;
+            delayBtns[i] = delay;
+            box.addView(row);
+        }
+        new AlertDialog.Builder(this)
+                .setTitle(Config.triggerLabel(triggerId) + I18n.t(" のマクロ"))
+                .setView(box)
+                .setPositiveButton(I18n.t("保存"), (d, w) -> {
+                    java.util.List<String[]> steps = new ArrayList<>();
+                    for (int i = 0; i < 3; i++) {
+                        if (!"none".equals(stepAction[i])) {
+                            steps.add(new String[]{stepAction[i],
+                                    String.valueOf(stepDelay[i])});
+                        }
+                    }
+                    if (steps.isEmpty()) {
+                        toast(I18n.t("マクロが空だよ"));
+                        return;
+                    }
+                    Config.setMacroSteps(this, triggerId,
+                            steps.toArray(new String[0][]));
+                    prefs.edit().putString("action_" + triggerId, "macro").apply();
+                    pick.setText(actionButtonText(triggerId));
+                    rebuildActiveShortcuts();
+                    WatchService.push(this);
+                    toast(I18n.t("マクロを設定した"));
                 })
                 .setNegativeButton(I18n.t("キャンセル"), null)
                 .show();
@@ -1322,6 +1490,10 @@ public class MainActivity extends Activity {
                 I18n.t("画面消灯中も物理キーを有効化"),
                 I18n.t("OFFにするとスリープ中のアクションボタン・カメラボタン誤爆を防ぐ")));
 
+        smartCard.addView(label(
+                I18n.t("画面常時点灯：")
+                        + (prefs.getBoolean("keepAwakeOn", false) ? "ON" : "OFF"),
+                13.5f, false));
         excludedAppsLabel = label("", 13.5f, false);
         updateExcludedAppsLabel();
         smartCard.addView(excludedAppsLabel);
@@ -1381,7 +1553,7 @@ public class MainActivity extends Activity {
         LinearLayout ovCard = card();
         ovCard.addView(sectionHeader(I18n.t("アプリ別・状況別の割り当て")));
         ovCard.addView(label(
-                I18n.t("優先順位は アプリ別 ＞ 画面OFF ＞ 横向き ＞ 充電中 ＞ 既定。")
+                I18n.t("優先順位は アプリ別 ＞ 画面OFF ＞ 横向き ＞ 時刻帯 ＞ Bluetooth接続中 ＞ Wi-Fi接続中 ＞ 充電中 ＞ 既定。")
                 + I18n.t("「なし」を選ぶとそのアプリ／状況では発火しない。")
                 + I18n.t("アプリ別割り当ては除外アプリより優先される。")
                 + I18n.t("指定アプリ・URL・シェル等のパラメータはトリガー側の設定を共用する。"),
@@ -1419,6 +1591,9 @@ public class MainActivity extends Activity {
                                         WatchService.push(this);
                                     }))));
         }
+        Button timeBtn = tonalButton(timeRangeLabel(), () -> pickTimeRange());
+        timeRangeButton = timeBtn;
+        ovCard.addView(timeBtn);
         rebuildOverrides();
         page.addView(ovCard);
 

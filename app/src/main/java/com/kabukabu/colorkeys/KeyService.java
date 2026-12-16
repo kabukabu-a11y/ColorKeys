@@ -61,6 +61,8 @@ public class KeyService extends IKeyService.Stub {
     private volatile boolean pocketNear = false;
     private volatile boolean charging = false;
     private volatile boolean keyguardLocked = false;
+    private volatile boolean bluetoothConnected = false;
+    private volatile boolean wifiConnected = false;
     private volatile long learnArmedAt = 0;
 
     // config (pushed from the app)
@@ -77,6 +79,9 @@ public class KeyService extends IKeyService.Stub {
     private volatile JSONObject actions = new JSONObject();
     private volatile JSONObject appOverrides = new JSONObject();
     private volatile JSONObject contextOverrides = new JSONObject();
+    private volatile JSONObject macros = new JSONObject();
+    private volatile int timeStartMin = 22 * 60;
+    private volatile int timeEndMin = 7 * 60;
     private final Map<String, Long> lastFiredAt = new HashMap<>();
 
     // System double-press-power gesture (ColorOS/Android: camera or wallet).
@@ -273,6 +278,9 @@ public class KeyService extends IKeyService.Stub {
             if (o.has("contextOverrides")) {
                 contextOverrides = o.getJSONObject("contextOverrides");
             }
+            if (o.has("macros")) macros = o.getJSONObject("macros");
+            timeStartMin = clamp(o.optInt("timeStartMin", timeStartMin), 0, 1439);
+            timeEndMin = clamp(o.optInt("timeEndMin", timeEndMin), 0, 1439);
             fwdRetryAt = 0;
             syncPowerDoubleGesture();
             requestGrabSync();
@@ -285,13 +293,16 @@ public class KeyService extends IKeyService.Stub {
     }
 
     @Override public void setDisplayState(int rotation, boolean screenOn, boolean near,
-                                           boolean isCharging, boolean locked) {
+                                           boolean isCharging, boolean locked,
+                                           boolean btConnected, boolean wifiConn) {
         boolean wasOn = screenInteractive;
         displayRotation = rotation;
         screenInteractive = screenOn;
         pocketNear = near;
         charging = isCharging;
         keyguardLocked = locked;
+        bluetoothConnected = btConnected;
+        wifiConnected = wifiConn;
         // The camera-button grab is released while the screen is off
         // (physical power key stays direct for wake-up; the stock
         // screen-off double-click launching the camera is harmless
@@ -306,6 +317,9 @@ public class KeyService extends IKeyService.Stub {
         sb.append("display: rot=").append(displayRotation)
           .append(" screenOn=").append(screenInteractive)
           .append(" charging=").append(charging)
+          .append(" bt=").append(bluetoothConnected)
+          .append(" wifi=").append(wifiConnected)
+          .append(" timeRange=").append(timeStartMin).append('-').append(timeEndMin)
           .append(" keyguardLocked=").append(keyguardLocked)
           .append(" paused=").append(pausedAll)
           .append(" navDoubleMs=").append(navDoubleMs).append('\n');
@@ -892,12 +906,13 @@ public class KeyService extends IKeyService.Stub {
                         long maxTapMs = 350L;
                         boolean tap = downAt != 0 && onBar && !fired && !cancelled
                                 && (now - downAt) < maxTapMs;
+                        long tapDown = downAt;
                         downAt = 0;
                         if (tap && assigned("nav_double")) {
                             if (now - lastTapUpAt <= navDoubleMs) {
                                 lastTapUpAt = 0;
                                 log("nav double tap fired");
-                                fireTrigger("nav_double");
+                                fireTrigger("nav_double", tapDown);
                             } else {
                                 lastTapUpAt = now;
                             }
@@ -937,7 +952,7 @@ public class KeyService extends IKeyService.Stub {
                         fired = true;
                     }
                     log("nav hold fired (rot=" + rot + ")");
-                    fireTrigger("nav_hold");
+                    fireTrigger("nav_hold", myDown);
                 }, navHoldMs, TimeUnit.MILLISECONDS);
                 return;
             }
@@ -1499,6 +1514,7 @@ public class KeyService extends IKeyService.Stub {
 
     private static final class KeyState {
         long downAt = 0;
+        long firstDownAt = 0; // first press of a single/double/triple sequence
         long lastUpAt = 0;
         boolean longFired = false;
         boolean singlePending = false;
@@ -1565,9 +1581,26 @@ public class KeyService extends IKeyService.Stub {
         return false;
     }
 
-    /** True when the trigger's default or any override is this action. */
+    /** True when the trigger's macro contains this action. */
+    private boolean macroContains(String triggerId, String action) {
+        JSONArray steps = macros.optJSONArray(triggerId);
+        if (steps == null) return false;
+        for (int i = 0; i < steps.length(); i++) {
+            if (action.equals(steps.optString(i, ""))) return true;
+        }
+        return false;
+    }
+
+    /** True when the trigger's default or any override is this action
+     *  (a macro containing the action also counts). */
     private boolean anyActionIs(String triggerId, String action) {
         if (action.equals(actions.optString(triggerId, "none"))) return true;
+        if (macroContains(triggerId, action)
+                && ("macro".equals(actions.optString(triggerId, "none"))
+                        || overrideActionIs(appOverrides, triggerId, "macro")
+                        || overrideActionIs(contextOverrides, triggerId, "macro"))) {
+            return true;
+        }
         return overrideActionIs(appOverrides, triggerId, action)
                 || overrideActionIs(contextOverrides, triggerId, action);
     }
@@ -1683,7 +1716,7 @@ public class KeyService extends IKeyService.Stub {
                         lastSlideAt.put(trig, now);
                         log("camera slide/half code=" + code + " "
                                 + spruceName(code) + " -> " + trig);
-                        fireTrigger(trig);
+                        fireTrigger(trig, now);
                     }
                 }
             }
@@ -1749,7 +1782,7 @@ public class KeyService extends IKeyService.Stub {
                     other.token++;
                 }
                 log("chord " + chord + " (codes " + chordPartner + "+" + code + ")");
-                fireTrigger(chord);
+                fireTrigger(chord, now);
                 return;
             }
             boolean firePowerDoubleNow = false;
@@ -1801,6 +1834,7 @@ public class KeyService extends IKeyService.Stub {
                     st.pendingCount = 0;
                     st.secondPress = false;
                     st.thirdPress = false;
+                    st.firstDownAt = now;
                     // Nothing to tell apart (no double/triple/long
                     // assigned): fire on DOWN instead of waiting for
                     // the release.
@@ -1811,9 +1845,11 @@ public class KeyService extends IKeyService.Stub {
                     }
                 }
             }
-            if (fireTripleNow) fireTrigger(prefix + "_triple");
-            if (firePowerDoubleNow) fireTrigger("power_double");
-            if (fireSingleNow) fireTrigger(prefix + "_single");
+            long pressAt;
+            synchronized (st) { pressAt = st.firstDownAt != 0 ? st.firstDownAt : now; }
+            if (fireTripleNow) fireTrigger(prefix + "_triple", pressAt);
+            if (firePowerDoubleNow) fireTrigger("power_double", pressAt);
+            if (fireSingleNow) fireTrigger(prefix + "_single", pressAt);
             if (!hasLong || fireTripleNow) return;
             final long myDown = now;
             timer.schedule(() -> {
@@ -1827,10 +1863,12 @@ public class KeyService extends IKeyService.Stub {
                     st.secondPress = false;
                     st.pendingCount = 0;
                 }
+                long pressAt2;
+                synchronized (st) { pressAt2 = st.firstDownAt != 0 ? st.firstDownAt : myDown; }
                 if (firstTapToo && assigned(prefix + "_single")) {
-                    fireTrigger(prefix + "_single");
+                    fireTrigger(prefix + "_single", pressAt2);
                 }
-                fireTrigger(prefix + "_long");
+                fireTrigger(prefix + "_long", pressAt2);
             }, longMs, TimeUnit.MILLISECONDS);
         } else {
             synchronized (heldCodes) { heldCodes.remove(code); }
@@ -1875,13 +1913,15 @@ public class KeyService extends IKeyService.Stub {
                                 if (st.token != token || st.pendingCount != 2) return;
                                 st.pendingCount = 0;
                             }
+                            long pressAt;
+                            synchronized (st) { pressAt = st.firstDownAt; }
                             if (assigned(prefix + "_double")) {
                                 if ("camera".equals(prefix)) {
                                     cameraDoubleFiredAt = SystemClock.elapsedRealtime();
                                 }
-                                fireTrigger(prefix + "_double");
+                                fireTrigger(prefix + "_double", pressAt);
                             } else if (assigned(prefix + "_single")) {
-                                fireTrigger(prefix + "_single");
+                                fireTrigger(prefix + "_single", pressAt);
                             }
                         }, doubleMs, TimeUnit.MILLISECONDS);
                     } else if (hasDouble) {
@@ -1904,12 +1944,18 @@ public class KeyService extends IKeyService.Stub {
                             st.singlePending = false;
                         }
                         if (assigned(prefix + "_single")) {
-                            fireTrigger(prefix + "_single");
+                            long pressAt;
+                            synchronized (st) { pressAt = st.firstDownAt; }
+                            fireTrigger(prefix + "_single", pressAt);
                         }
                     }, doubleMs, TimeUnit.MILLISECONDS);
                 }
             }
-            if (fire != null) fireTrigger(fire);
+            if (fire != null) {
+                long pressAt;
+                synchronized (st) { pressAt = st.firstDownAt; }
+                fireTrigger(fire, pressAt);
+            }
         }
     }
 
@@ -1935,7 +1981,7 @@ public class KeyService extends IKeyService.Stub {
             cameraGestureUntil = now + 400;
         }
         log("camera gesture " + spruceName(code) + " -> " + trig);
-        fireTrigger(trig);
+        fireTrigger(trig, now);
     }
 
     private void logcatSnapWatcher() {
@@ -2176,9 +2222,14 @@ public class KeyService extends IKeyService.Stub {
     }
 
     private void fireTrigger(String triggerId) {
+        fireTrigger(triggerId, SystemClock.elapsedRealtime());
+    }
+
+    private void fireTrigger(String triggerId, long pressAt) {
         final long queuedAt = SystemClock.elapsedRealtime();
+        final long press = pressAt != 0 ? pressAt : queuedAt;
         try {
-            dispatcher.execute(() -> doFire(triggerId, queuedAt));
+            dispatcher.execute(() -> doFire(triggerId, queuedAt, press));
         } catch (RejectedExecutionException ignored) {}
     }
 
@@ -2205,9 +2256,19 @@ public class KeyService extends IKeyService.Stub {
         }
     }
 
-    /** Priority: per-app override > screen-off > landscape > charging
-     *  > default. The foreground package is only looked up when an
-     *  app override or the excluded list could matter. */
+    /** Priority: per-app override > screen-off > landscape >
+     *  time_range > bluetooth > wifi > charging > default. The
+     *  foreground package is only looked up when an app override or
+     *  the excluded list could matter. */
+    private boolean inTimeRange() {
+        java.util.Calendar cal = java.util.Calendar.getInstance();
+        int now = cal.get(java.util.Calendar.HOUR_OF_DAY) * 60
+                + cal.get(java.util.Calendar.MINUTE);
+        int start = timeStartMin, end = timeEndMin;
+        if (start == end) return true; // same start/end = all day
+        if (start < end) return now >= start && now < end;
+        return now >= start || now < end; // wraps midnight
+    }
     private Resolved resolveAction(String triggerId) {
         String fg = "";
         JSONObject appOv = appOverrides;
@@ -2245,6 +2306,27 @@ public class KeyService extends IKeyService.Stub {
                         "landscape", fg);
             }
         }
+        if (inTimeRange()) {
+            JSONObject inner = ctx.optJSONObject("time_range");
+            if (inner != null && inner.has(triggerId)) {
+                return new Resolved(inner.optString(triggerId, "none"),
+                        "time_range", fg);
+            }
+        }
+        if (bluetoothConnected) {
+            JSONObject inner = ctx.optJSONObject("bluetooth");
+            if (inner != null && inner.has(triggerId)) {
+                return new Resolved(inner.optString(triggerId, "none"),
+                        "bluetooth", fg);
+            }
+        }
+        if (wifiConnected) {
+            JSONObject inner = ctx.optJSONObject("wifi");
+            if (inner != null && inner.has(triggerId)) {
+                return new Resolved(inner.optString(triggerId, "none"),
+                        "wifi", fg);
+            }
+        }
         if (charging) {
             JSONObject inner = ctx.optJSONObject("charging");
             if (inner != null && inner.has(triggerId)) {
@@ -2255,7 +2337,7 @@ public class KeyService extends IKeyService.Stub {
         return new Resolved(actions.optString(triggerId, "none"), "default", fg);
     }
 
-    private void doFire(String triggerId, long queuedAt) {
+    private void doFire(String triggerId, long queuedAt, long pressAt) {
         if (pausedAll) {
             log("trigger " + triggerId + " suppressed (paused)");
             return;
@@ -2298,7 +2380,9 @@ public class KeyService extends IKeyService.Stub {
                 + ("default".equals(r.source) ? "" : " (" + r.source + ")"));
         if ("camera".equals(action)) {
             // Haptic first (oneway call, the app vibrates in parallel),
-            // then launch from here: no hop through the app.
+            // then launch from here: no hop through the app. The wallet
+            // guard runs on its own thread, so it never delays launch.
+            long dispatchStart = SystemClock.elapsedRealtime();
             notifyApp(triggerId, action, true);
             if ("power_double".equals(triggerId)
                     || "power_triple".equals(triggerId)) {
@@ -2307,10 +2391,26 @@ public class KeyService extends IKeyService.Stub {
                 }
                 startWalletGuard();
             }
+            long launchStart = SystemClock.elapsedRealtime();
             launchCamera();
-            log("camera launched "
-                    + (SystemClock.elapsedRealtime() - queuedAt) + "ms after trigger");
+            long done = SystemClock.elapsedRealtime();
+            log("camera timing trigger=" + triggerId
+                    + " pressToLaunch=" + (launchStart - pressAt) + "ms"
+                    + " judgement=" + (queuedAt - pressAt) + "ms"
+                    + " queue=" + (dispatchStart - queuedAt) + "ms"
+                    + " preLaunch=" + (launchStart - dispatchStart) + "ms"
+                    + " launchCall=" + (done - launchStart) + "ms"
+                    + " total=" + (done - queuedAt) + "ms"
+                    + " component=" + (cameraComponent != null
+                            ? cameraComponent.flattenToShortString() : "(implicit)"));
             return;
+        }
+        if ("macro".equals(action)
+                && ("power_double".equals(triggerId)
+                        || "power_triple".equals(triggerId))
+                && macroContains(triggerId, "camera")) {
+            // Macro steps run app-side; still guard the wallet race.
+            startWalletGuard();
         }
         boolean handled = false;
         if ("cts".equals(action)) handled = fireCts();
@@ -2320,8 +2420,13 @@ public class KeyService extends IKeyService.Stub {
 
     private boolean cameraActionAssigned() {
         if (hasActionInRoot(actions, "camera")) return true;
-        return hasActionInNested(appOverrides, "camera")
-                || hasActionInNested(contextOverrides, "camera");
+        if (hasActionInNested(appOverrides, "camera")
+                || hasActionInNested(contextOverrides, "camera")) return true;
+        java.util.Iterator<String> it = macros.keys();
+        while (it.hasNext()) {
+            if (macroContains(it.next(), "camera")) return true;
+        }
+        return false;
     }
 
     private static boolean hasActionInRoot(JSONObject obj, String action) {
