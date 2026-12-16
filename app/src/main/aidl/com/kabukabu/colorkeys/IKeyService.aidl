@@ -8,5 +8,6 @@ interface IKeyService {
     boolean triggerCts() = 5;
     boolean triggerGemini() = 6;
     String shell(String cmd) = 7;
+    void setDisplayState(int rotation, boolean screenOn, boolean pocketNear) = 8;
     void destroy() = 16777114;
 }

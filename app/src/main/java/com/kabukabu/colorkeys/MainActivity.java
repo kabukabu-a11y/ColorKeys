@@ -1,16 +1,21 @@
 package com.kabukabu.colorkeys;
 
+import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.content.res.Configuration;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
@@ -22,6 +27,7 @@ import android.os.Looper;
 import android.os.PowerManager;
 import android.provider.Settings;
 import android.text.Editable;
+import android.text.InputType;
 import android.text.TextWatcher;
 import android.view.Choreographer;
 import android.view.Gravity;
@@ -29,8 +35,10 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.ViewGroup;
+import android.view.animation.DecelerateInterpolator;
 import android.widget.BaseAdapter;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
@@ -38,7 +46,6 @@ import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
-import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 import com.qmdeve.liquidglass.widget.LiquidGlassView;
@@ -46,21 +53,24 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import org.json.JSONObject;
 import rikka.shizuku.Shizuku;
 
 /**
- * UI follows OriginOS-MEMC: Dynamic Color palette, cards, hero status,
- * 4 tabs and a floating liquid-glass pill navigation bar (spring-driven
- * indicator, drag to follow the finger).
+ * ColorOS 15/16 Aquamorphic-inspired UI + LiquidGlass floating pill bar.
  */
 public class MainActivity extends Activity {
 
     private SharedPreferences prefs;
     private Palette pal;
-    private TextView heroTitle, heroSub, diagView, setupStatus, defaultAppLabel;
+    private boolean lastNight;
+    private TextView heroTitle, heroSub, heroDot, heroStatusChip, diagView,
+            setupStatus, defaultAppLabel, learnedCodesLabel, excludedAppsLabel,
+            hapticStyleLabel;
+    private LinearLayout activeShortcutsBox;
     private Button toggleBtn;
     private int currentTab = 0;
     private View navIndicator;
@@ -71,15 +81,9 @@ public class MainActivity extends Activity {
     private ScrollView mainScroll;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private boolean startAfterGrant = false;
-    // The Shizuku binder arrives asynchronously via ShizukuProvider; without
-    // these listeners the UI kept saying "停止" even after it arrived, and a
-    // granted permission never led anywhere until "開始" was pressed again.
-    private final Shizuku.OnBinderReceivedListener binderReceived = () -> {
-        handler.post(this::render);
-    };
-    private final Shizuku.OnBinderDeadListener binderDead = () -> {
-        handler.post(this::render);
-    };
+
+    private final Shizuku.OnBinderReceivedListener binderReceived = () -> handler.post(this::render);
+    private final Shizuku.OnBinderDeadListener binderDead = () -> handler.post(this::render);
     private final Shizuku.OnRequestPermissionResultListener permissionResult =
             (requestCode, grantResult) -> handler.post(() -> {
                 if (grantResult == PackageManager.PERMISSION_GRANTED) {
@@ -100,7 +104,7 @@ public class MainActivity extends Activity {
         }
     };
 
-    // ---- palette (Dynamic Color on SDK 31+, fallback otherwise) ----
+    // ---- ColorOS Aquamorphic Palette ----
     private static final class Palette {
         final int bg, card, cardAlt, primary, onPrimary, primaryContainer,
                 onPrimaryContainer, text, textSub, outline, danger, ok;
@@ -119,36 +123,34 @@ public class MainActivity extends Activity {
     private Palette palette() {
         boolean dark = (getResources().getConfiguration().uiMode
                 & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
-        if (Build.VERSION.SDK_INT >= 31) {
-            if (dark) return new Palette(
-                    getColor(android.R.color.system_neutral1_900),
-                    getColor(android.R.color.system_neutral1_800),
-                    getColor(android.R.color.system_neutral2_800),
-                    getColor(android.R.color.system_accent1_200),
-                    getColor(android.R.color.system_accent1_800),
-                    getColor(android.R.color.system_accent1_700),
-                    getColor(android.R.color.system_accent1_100),
-                    getColor(android.R.color.system_neutral1_50),
-                    getColor(android.R.color.system_neutral2_200),
-                    getColor(android.R.color.system_neutral2_600),
-                    0xFFF2B8B5, 0xFF9BD8A8);
+        if (dark) {
             return new Palette(
-                    getColor(android.R.color.system_neutral1_50), 0xFFFFFFFF,
-                    getColor(android.R.color.system_neutral2_100),
-                    getColor(android.R.color.system_accent1_600), 0xFFFFFFFF,
-                    getColor(android.R.color.system_accent1_100),
-                    getColor(android.R.color.system_accent1_900),
-                    getColor(android.R.color.system_neutral1_900),
-                    getColor(android.R.color.system_neutral2_700),
-                    getColor(android.R.color.system_neutral2_300),
-                    0xFFB3261E, 0xFF1E7A34);
+                    0xFF0B0E14, // deep obsidian bg
+                    0xFF151A23, // elevated ColorOS dark card
+                    0xFF1E2532, // inner pill/row card
+                    0xFF4D94FF, // ColorOS Azure Blue
+                    0xFF061A3A,
+                    0xFF162C52, // deep sapphire container
+                    0xFFD6E6FF,
+                    0xFFF1F5F9,
+                    0xFF94A3B8,
+                    0xFF283244,
+                    0xFFFF6B6B,
+                    0xFF25C98E);
         }
-        if (dark) return new Palette(0xFF121212, 0xFF1E1E1E, 0xFF2A2A2A, 0xFFA8C7FA,
-                0xFF062E6F, 0xFF0842A0, 0xFFD3E3FD, 0xFFE3E3E3, 0xFFB0B0B0,
-                0xFF5A5A5A, 0xFFF2B8B5, 0xFF9BD8A8);
-        return new Palette(0xFFF7F7F7, 0xFFFFFFFF, 0xFFEFF1F5, 0xFF0B57D0, 0xFFFFFFFF,
-                0xFFD3E3FD, 0xFF041E49, 0xFF1B1B1B, 0xFF5F6368, 0xFFC4C7C5,
-                0xFFB3261E, 0xFF1E7A34);
+        return new Palette(
+                0xFFF4F6FA, // ColorOS soft mist gray-blue bg
+                0xFFFFFFFF, // crisp white card
+                0xFFF0F3F9, // soft inner row card
+                0xFF0066FF, // ColorOS signature Azure Blue
+                0xFFFFFFFF,
+                0xFFE6F0FF, // ice-blue container
+                0xFF003E9C,
+                0xFF111827,
+                0xFF64748B,
+                0xFFDCE3EE,
+                0xFFFA5151,
+                0xFF00B578);
     }
 
     private int blend(int a, int b, float t) {
@@ -173,11 +175,94 @@ public class MainActivity extends Activity {
         return d;
     }
 
-    // ---- common components (MEMC style) ----
+    // ---- ColorOS Custom Capsule Switch ----
+    interface ColorSwitchListener {
+        void onCheckedChanged(ColorSwitch view, boolean isChecked);
+    }
+
+    private final class ColorSwitch extends View {
+
+        private boolean checked;
+        private float progress;
+        private ValueAnimator anim;
+        private ColorSwitchListener listener;
+        private final Paint trackPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint thumbPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF trackRect = new RectF();
+
+        ColorSwitch(Context ctx, boolean initial) {
+            super(ctx);
+            this.checked = initial;
+            this.progress = initial ? 1f : 0f;
+            setClickable(true);
+            setFocusable(true);
+            setOnClickListener(v -> toggle());
+        }
+
+        void setOnCheckedChangeListener(ColorSwitchListener l) {
+            this.listener = l;
+        }
+
+        void setChecked(boolean value) {
+            if (this.checked == value) return;
+            this.checked = value;
+            animateTo(value ? 1f : 0f);
+            if (listener != null) listener.onCheckedChanged(this, checked);
+        }
+
+        void toggle() {
+            setChecked(!checked);
+        }
+
+        private void animateTo(float target) {
+            if (anim != null) anim.cancel();
+            anim = ValueAnimator.ofFloat(progress, target);
+            anim.setDuration(200);
+            anim.setInterpolator(new DecelerateInterpolator(2f));
+            anim.addUpdateListener(a -> {
+                progress = (Float) a.getAnimatedValue();
+                invalidate();
+            });
+            anim.start();
+        }
+
+        @Override
+        protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+            setMeasuredDimension(dp(48), dp(28));
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            float w = getWidth();
+            float h = getHeight();
+            float pad = dp(1);
+            trackRect.set(pad, pad, w - pad, h - pad);
+            float r = (h - pad * 2f) / 2f;
+
+            int offTrack = pal.outline;
+            int onTrack = pal.primary;
+            trackPaint.setColor(blend(offTrack, onTrack, progress));
+            canvas.drawRoundRect(trackRect, r, r, trackPaint);
+
+            float thumbMargin = dp(3);
+            float thumbR = (h - thumbMargin * 2f) / 2f;
+            float minCx = thumbMargin + thumbR;
+            float maxCx = w - thumbMargin - thumbR;
+            float cx = minCx + (maxCx - minCx) * progress;
+            float cy = h / 2f;
+
+            thumbPaint.setColor(0x22000000);
+            canvas.drawCircle(cx, cy + dp(1), thumbR, thumbPaint);
+            thumbPaint.setColor(0xFFFFFFFF);
+            canvas.drawCircle(cx, cy, thumbR, thumbPaint);
+        }
+    }
+
+    // ---- ColorOS UI components ----
     private LinearLayout card() {
         LinearLayout c = new LinearLayout(this);
         c.setOrientation(LinearLayout.VERTICAL);
-        c.setBackground(roundBg(pal.card, 20));
+        c.setBackground(roundBg(pal.card, 22, alpha(pal.outline, 110)));
         c.setPadding(dp(16), dp(16), dp(16), dp(16));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -192,7 +277,7 @@ public class MainActivity extends Activity {
         v.setTextSize(13f);
         v.setTextColor(pal.primary);
         v.setTypeface(Typeface.DEFAULT_BOLD);
-        v.setPadding(0, 0, 0, dp(8));
+        v.setPadding(0, 0, 0, dp(6));
         return v;
     }
 
@@ -200,8 +285,9 @@ public class MainActivity extends Activity {
         TextView v = new TextView(this);
         v.setText(t);
         v.setTextSize(size);
+        v.setLineSpacing(dp(2), 1f);
         v.setTextColor(sub ? pal.textSub : pal.text);
-        v.setPadding(0, dp(6), 0, 0);
+        v.setPadding(0, dp(4), 0, 0);
         return v;
     }
 
@@ -212,11 +298,10 @@ public class MainActivity extends Activity {
         v.setTypeface(Typeface.DEFAULT_BOLD);
         v.setTextColor(pal.onPrimaryContainer);
         v.setBackground(roundBg(pal.primaryContainer, 24));
-        v.setPadding(dp(8), dp(2), dp(8), dp(2));
+        v.setPadding(dp(9), dp(3), dp(9), dp(3));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.rightMargin = dp(6);
-        lp.topMargin = dp(4);
+        lp.leftMargin = dp(6);
         v.setLayoutParams(lp);
         return v;
     }
@@ -225,13 +310,14 @@ public class MainActivity extends Activity {
         Button b = new Button(this);
         b.setText(t);
         b.setAllCaps(false);
-        b.setTextSize(15f);
+        b.setTextSize(14f);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
         b.setTextColor(fg);
-        b.setBackground(roundBg(bg, 14, stroke));
-        b.setMinHeight(dp(48));
+        b.setBackground(roundBg(bg, 16, stroke));
+        b.setMinHeight(dp(46));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(6);
+        lp.topMargin = dp(8);
         b.setLayoutParams(lp);
         return b;
     }
@@ -254,21 +340,34 @@ public class MainActivity extends Activity {
         return b;
     }
 
-    private LinearLayout switchRow(String key, boolean def, String text) {
+    private LinearLayout switchRow(String key, boolean def, String text, String subText) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(0, dp(6), 0, dp(6));
+        row.setPadding(0, dp(8), 0, dp(8));
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
         TextView tv = new TextView(this);
         tv.setText(text);
         tv.setTextSize(15f);
         tv.setTextColor(pal.text);
-        row.addView(tv, new LinearLayout.LayoutParams(
+        col.addView(tv);
+        if (subText != null && !subText.isEmpty()) {
+            TextView sub = new TextView(this);
+            sub.setText(subText);
+            sub.setTextSize(12f);
+            sub.setTextColor(pal.textSub);
+            sub.setPadding(0, dp(2), 0, 0);
+            col.addView(sub);
+        }
+        row.addView(col, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        Switch sw = new Switch(this);
-        sw.setChecked(prefs.getBoolean(key, def));
-        sw.setOnCheckedChangeListener((v, checked) ->
-                prefs.edit().putBoolean(key, checked).apply());
+        ColorSwitch sw = new ColorSwitch(this, prefs.getBoolean(key, def));
+        sw.setOnCheckedChangeListener((v, checked) -> {
+            prefs.edit().putBoolean(key, checked).apply();
+            WatchService.push(this);
+            render();
+        });
         row.addView(sw);
         return row;
     }
@@ -277,7 +376,8 @@ public class MainActivity extends Activity {
                                    String text, String unit) {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        TextView tv = label("", 15f, false);
+        box.setPadding(0, dp(4), 0, dp(4));
+        TextView tv = label("", 14f, false);
         int cur = prefs.getInt(key, def);
         tv.setText(text + "：" + cur + unit);
         box.addView(tv);
@@ -310,6 +410,8 @@ public class MainActivity extends Activity {
         } catch (Throwable ignored) {}
         prefs = Config.prefs(this);
         pal = palette();
+        lastNight = (getResources().getConfiguration().uiMode
+                & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
 
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
@@ -317,18 +419,24 @@ public class MainActivity extends Activity {
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(pal.bg);
 
+        // ColorOS Top Header Bar
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setPadding(dp(16), dp(16), dp(16), dp(8));
+        bar.setPadding(dp(18), dp(16), dp(18), dp(10));
         TextView title = new TextView(this);
         title.setText("ColorKeys");
-        title.setTextSize(22f);
+        title.setTextSize(24f);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setTextColor(pal.text);
         bar.addView(title, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        bar.addView(badge("v0.2.1"));
+
+        heroStatusChip = new TextView(this);
+        heroStatusChip.setTextSize(11f);
+        heroStatusChip.setTypeface(Typeface.DEFAULT_BOLD);
+        heroStatusChip.setPadding(dp(10), dp(4), dp(10), dp(4));
+        bar.addView(heroStatusChip);
         bar.addView(badge("ColorOS"));
         content.addView(bar);
 
@@ -336,7 +444,7 @@ public class MainActivity extends Activity {
         for (int i = 0; i < 4; i++) {
             LinearLayout page = new LinearLayout(this);
             page.setOrientation(LinearLayout.VERTICAL);
-            page.setPadding(dp(16), dp(8), dp(16), dp(140));
+            page.setPadding(dp(16), dp(6), dp(16), dp(140));
             page.setVisibility(View.GONE);
             pages.add(page);
         }
@@ -369,6 +477,13 @@ public class MainActivity extends Activity {
         render();
     }
 
+    @Override public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        boolean night = (newConfig.uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                == Configuration.UI_MODE_NIGHT_YES;
+        if (night != lastNight) recreate();
+    }
+
     @Override protected void onResume() {
         super.onResume();
         handler.post(refreshTick);
@@ -388,16 +503,14 @@ public class MainActivity extends Activity {
         super.onDestroy();
     }
 
-    // ---- floating glass pill nav (MEMC / Hiraku mechanics) ----
+    // ---- floating glass pill nav ----
 
     private void buildNav(FrameLayout root, LinearLayout content, List<LinearLayout> pages) {
-        String[] tabLabels = {"ホーム", "トリガー", "診断", "設定"};
+        String[] tabLabels = {"● ホーム", "⌘ トリガー", "≡ 診断", "⚙ 設定"};
         boolean dark = (getResources().getConfiguration().uiMode
                 & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
         boolean glassOn = Build.VERSION.SDK_INT >= 33;
 
-        // Glass must never take the whole app down: any failure while
-        // creating/binding it falls back to the plain pill below.
         LiquidGlassView barGlass = null;
         if (glassOn) {
             try {
@@ -406,7 +519,7 @@ public class MainActivity extends Activity {
                 barGlass.setTintColorRed(((pal.card >> 16) & 0xFF) / 255f);
                 barGlass.setTintColorGreen(((pal.card >> 8) & 0xFF) / 255f);
                 barGlass.setTintColorBlue((pal.card & 0xFF) / 255f);
-                barGlass.setTintAlpha(dark ? 0.54f : 0.62f);
+                barGlass.setTintAlpha(dark ? 0.56f : 0.66f);
                 barGlass.setBlurRadius(24f);
                 barGlass.setElevation(dp(8));
                 root.addView(barGlass, barParams());
@@ -419,8 +532,8 @@ public class MainActivity extends Activity {
         FrameLayout nav = new FrameLayout(this);
         if (!glassOn) {
             nav.setBackground(roundBg(
-                    alpha(blend(pal.card, pal.primary, 0.08f), 222), 31,
-                    alpha(pal.outline, 140)));
+                    alpha(blend(pal.card, pal.primary, 0.06f), 232), 31,
+                    alpha(pal.outline, 150)));
             nav.setElevation(dp(8));
         }
         View indicator = null;
@@ -432,7 +545,7 @@ public class MainActivity extends Activity {
                 g.setTintColorRed(((tint >> 16) & 0xFF) / 255f);
                 g.setTintColorGreen(((tint >> 8) & 0xFF) / 255f);
                 g.setTintColorBlue((tint & 0xFF) / 255f);
-                g.setTintAlpha(dark ? 0.10f : 0.16f);
+                g.setTintAlpha(dark ? 0.12f : 0.16f);
                 g.setBlurRadius(12f);
                 g.setRefractionHeight(dp(14));
                 g.setRefractionOffset(-dp(20));
@@ -445,15 +558,14 @@ public class MainActivity extends Activity {
                 if (barGlass != null) root.removeView(barGlass);
                 barGlass = null;
                 nav.setBackground(roundBg(
-                        alpha(blend(pal.card, pal.primary, 0.08f), 222), 31,
-                        alpha(pal.outline, 140)));
+                        alpha(blend(pal.card, pal.primary, 0.06f), 232), 31,
+                        alpha(pal.outline, 150)));
                 nav.setElevation(dp(8));
             }
         }
         if (indicator == null) {
             indicator = new View(this);
-            indicator.setBackground(roundBg(
-                    blend(pal.primaryContainer, 0xFF00BFA5, 0.18f), 27));
+            indicator.setBackground(roundBg(pal.primaryContainer, 27));
         }
         navIndicator = indicator;
         FrameLayout.LayoutParams indLp = new FrameLayout.LayoutParams(0, dp(54));
@@ -466,7 +578,7 @@ public class MainActivity extends Activity {
         for (String labelText : tabLabels) {
             TextView tv = new TextView(this);
             tv.setText(labelText);
-            tv.setTextSize(13f);
+            tv.setTextSize(12.5f);
             tv.setGravity(Gravity.CENTER);
             tv.setMaxLines(1);
             navLabels.add(tv);
@@ -534,14 +646,11 @@ public class MainActivity extends Activity {
                         ((LiquidGlassView) ind).bind(content);
                     }
                 } catch (Throwable ignored) {
-                    // Shader/bind failure: hide glass, keep plain nav usable.
                     if (bg != null) bg.setVisibility(View.GONE);
-                    if (ind != null) ind.setBackground(roundBg(
-                            blend(pal.primaryContainer, 0xFF00BFA5, 0.18f), 27));
+                    if (ind != null) ind.setBackground(roundBg(pal.primaryContainer, 27));
                 }
             });
         }
-        // Keep a reference for selectTab spring calls.
         navView = nav;
         pagesRef = pages;
     }
@@ -552,9 +661,9 @@ public class MainActivity extends Activity {
     private FrameLayout.LayoutParams barParams() {
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(62), Gravity.BOTTOM);
-        lp.leftMargin = dp(20);
-        lp.rightMargin = dp(20);
-        lp.bottomMargin = dp(20);
+        lp.leftMargin = dp(18);
+        lp.rightMargin = dp(18);
+        lp.bottomMargin = dp(18);
         return lp;
     }
 
@@ -583,6 +692,7 @@ public class MainActivity extends Activity {
         } else if (navView != null) {
             startNavSpring(navView);
         }
+        if (i == 0) rebuildActiveShortcuts();
         if (i == 2) refreshDiag();
     }
 
@@ -590,7 +700,7 @@ public class MainActivity extends Activity {
         for (int j = 0; j < navLabels.size(); j++) {
             TextView tv = navLabels.get(j);
             if (j == selected) {
-                tv.setTextColor(pal.onPrimaryContainer);
+                tv.setTextColor(pal.primary);
                 tv.setTypeface(Typeface.DEFAULT_BOLD);
             } else {
                 tv.setTextColor(pal.textSub);
@@ -660,13 +770,25 @@ public class MainActivity extends Activity {
 
     private void buildHome(LinearLayout page) {
         LinearLayout hero = card();
+        LinearLayout heroTop = new LinearLayout(this);
+        heroTop.setOrientation(LinearLayout.HORIZONTAL);
+        heroTop.setGravity(Gravity.CENTER_VERTICAL);
+
+        heroDot = new TextView(this);
+        heroDot.setText("● ");
+        heroDot.setTextSize(20f);
+        heroDot.setTextColor(pal.textSub);
+        heroTop.addView(heroDot);
+
         heroTitle = new TextView(this);
         heroTitle.setText("停止中");
-        heroTitle.setTextSize(30f);
+        heroTitle.setTextSize(28f);
         heroTitle.setTypeface(Typeface.DEFAULT_BOLD);
         heroTitle.setTextColor(pal.text);
-        hero.addView(heroTitle);
-        heroSub = label("", 14f, true);
+        heroTop.addView(heroTitle);
+        hero.addView(heroTop);
+
+        heroSub = label("", 13.5f, true);
         hero.addView(heroSub);
         toggleBtn = filledButton("開始", this::toggleRunning);
         hero.addView(toggleBtn);
@@ -679,35 +801,73 @@ public class MainActivity extends Activity {
         }));
         page.addView(hero);
 
-        LinearLayout guide = card();
-        guide.addView(sectionHeader("使い方"));
-        guide.addView(label(
-                "ナビバー長押し・2回押し、電源、アクションボタン（Snap Key）、"
-                + "カメラコントロールに、好きなアクションを割り当てるアプリ。"
-                + "Shizuku経由で動く。トリガータブで各ボタンに何を開くか選べる。", 14f, true));
-        guide.addView(label(
-                "入力は観測だけなので、ナビバーの通常タップやスワイプ"
-                + "（ホーム・戻る・アプリ切替）は今まで通り反応する。"
-                + "長押し・2回押しの時だけ追加でアクションが走る。", 14f, true));
-        guide.addView(label(
-                "アクションボタンは設定で「なし」にしておくと競合しない。"
-                + "電源はシステムの動作（画面オン/オフ、小布）を止められないので、"
-                + "2回押し・長押しはそれと並行して発動する。", 14f, true));
-        page.addView(guide);
+        // Active Shortcuts Overview Card (ColorOS quick summary)
+        LinearLayout activeCard = card();
+        activeCard.addView(sectionHeader("有効なショートカット一覧"));
+        activeShortcutsBox = new LinearLayout(this);
+        activeShortcutsBox.setOrientation(LinearLayout.VERTICAL);
+        activeCard.addView(activeShortcutsBox);
+        rebuildActiveShortcuts();
+        page.addView(activeCard);
 
         LinearLayout setup = card();
-        setup.addView(sectionHeader("セットアップ"));
-        setupStatus = label("", 14f, true);
+        setup.addView(sectionHeader("ColorOS セットアップ"));
+        setupStatus = label("", 13.5f, true);
         setup.addView(setupStatus);
         setup.addView(tonalButton("Shizuku権限を与える", this::grantShizuku));
         setup.addView(tonalButton("電池最適化を無効にする", this::requestBatteryExemption));
         setup.addView(tonalButton("自動起動の設定を開く（ColorOS）",
                 this::openAutoStartSettings));
         setup.addView(label(
-                "再起動後に自動で戻したい場合は、設定タブの「再起動後に自動開始」を"
-                + "入れたうえで、ColorOS側でもColorKeysの自動起動を許可してね。"
-                + "Shizuku自体の再起動も必要。", 13f, true));
+                "コントロールセンター（クイック設定）に「ColorKeys」タイルを追加すると、"
+                + "通知シェードからワンタップでON/OFFできるよ。", 12.5f, true));
         page.addView(setup);
+    }
+
+    private void rebuildActiveShortcuts() {
+        if (activeShortcutsBox == null) return;
+        activeShortcutsBox.removeAllViews();
+        int count = 0;
+        for (String[] t : Config.TRIGGERS) {
+            String id = t[0];
+            if (!Config.enabled(this, id)) continue;
+            String act = Config.action(this, id);
+            if ("none".equals(act)) continue;
+            count++;
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setBackground(roundBg(pal.cardAlt, 12));
+            row.setPadding(dp(12), dp(8), dp(12), dp(8));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.topMargin = dp(6);
+            row.setLayoutParams(lp);
+
+            TextView left = new TextView(this);
+            left.setText(t[1]);
+            left.setTextSize(13.5f);
+            left.setTypeface(Typeface.DEFAULT_BOLD);
+            left.setTextColor(pal.text);
+            row.addView(left, new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            TextView right = new TextView(this);
+            right.setText(actionButtonText(id));
+            right.setTextSize(12.5f);
+            right.setTextColor(pal.primary);
+            right.setTypeface(Typeface.DEFAULT_BOLD);
+            row.addView(right);
+
+            row.setOnClickListener(v -> {
+                if (pagesRef != null) selectTab(1, pagesRef);
+            });
+            activeShortcutsBox.addView(row);
+        }
+        if (count == 0) {
+            activeShortcutsBox.addView(label(
+                    "有効なショートカットはまだないよ。トリガータブで割り当ててね。", 13.5f, true));
+        }
     }
 
     private String actionButtonText(String triggerId) {
@@ -716,108 +876,128 @@ public class MainActivity extends Activity {
             String label = Config.appLabel(this, triggerId);
             return label.isEmpty() ? "指定アプリ（未選択）" : "アプリ：" + label;
         }
+        if ("url".equals(action)) {
+            String u = Config.triggerUrl(this, triggerId);
+            return u.isEmpty() ? "URL（未入力）" : "URL：" + u;
+        }
         return Config.actionLabel(action);
     }
 
     private void buildTriggers(LinearLayout page) {
-        LinearLayout card = card();
-        card.addView(sectionHeader("トリガー → アクション"));
-        card.addView(label(
-                "各トリガーで何を開くか選べる。右のスイッチでトリガーごとに"
-                + "有効／無効も切り替えられる。「指定アプリを開く」を選ぶと"
-                + "検索付きのアプリ一覧が出る（ボタン長押しでもアプリを変更できる）。"
-                + "「テスト」でその場でアクションを試せる。", 14f, true));
-        for (String[] t : Config.TRIGGERS) {
-            String id = t[0];
-            LinearLayout box = new LinearLayout(this);
-            box.setOrientation(LinearLayout.VERTICAL);
-            box.setBackground(roundBg(pal.cardAlt, 14));
-            box.setPadding(dp(12), dp(10), dp(12), dp(10));
-            LinearLayout.LayoutParams boxLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT);
-            boxLp.topMargin = dp(8);
-            box.setLayoutParams(boxLp);
+        String[][] categories = {
+            {"nav", "ナビゲーションバー（縦・横画面自動対応）"},
+            {"snap", "アクションボタン（Snap Key）"},
+            {"camera", "カメラコントロール（Quick Button）"},
+            {"power", "電源ボタン"},
+            {"volume", "音量ボタン（長押し・2回押し）"},
+        };
 
-            LinearLayout top = new LinearLayout(this);
-            top.setOrientation(LinearLayout.HORIZONTAL);
-            top.setGravity(Gravity.CENTER_VERTICAL);
-            TextView name = new TextView(this);
-            name.setText(t[1]);
-            name.setTextSize(15f);
-            name.setTypeface(Typeface.DEFAULT_BOLD);
-            name.setTextColor(pal.text);
-            top.addView(name, new LinearLayout.LayoutParams(
-                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            Switch sw = new Switch(this);
-            sw.setChecked(Config.enabled(this, id));
-            top.addView(sw);
-            box.addView(top);
-
-            LinearLayout bottom = new LinearLayout(this);
-            bottom.setOrientation(LinearLayout.HORIZONTAL);
-            bottom.setGravity(Gravity.CENTER_VERTICAL);
-            Button pick = new Button(this);
-            pick.setAllCaps(false);
-            pick.setTextSize(14f);
-            pick.setTextColor(pal.onPrimaryContainer);
-            pick.setBackground(roundBg(pal.primaryContainer, 14));
-            pick.setText(actionButtonText(id));
-            pick.setOnClickListener(v -> pickAction(id, pick));
-            pick.setOnLongClickListener(v -> {
-                if ("app".equals(Config.action(this, id))) {
-                    pickAppForTrigger(id, pick);
-                    return true;
-                }
-                return false;
-            });
-            LinearLayout.LayoutParams pickLp = new LinearLayout.LayoutParams(
-                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            pickLp.topMargin = dp(6);
-            bottom.addView(pick, pickLp);
-            Button test = new Button(this);
-            test.setAllCaps(false);
-            test.setTextSize(14f);
-            test.setText("テスト");
-            test.setTextColor(pal.primary);
-            test.setBackground(roundBg(Color.TRANSPARENT, 14, pal.outline));
-            test.setOnClickListener(v -> testTrigger(id));
-            LinearLayout.LayoutParams testLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT);
-            testLp.leftMargin = dp(8);
-            testLp.topMargin = dp(6);
-            bottom.addView(test, testLp);
-            box.addView(bottom);
-
-            Runnable applyEnabled = () -> {
-                boolean on = Config.enabled(this, id);
-                box.setAlpha(on ? 1f : 0.55f);
-                pick.setEnabled(on);
-                test.setEnabled(on);
-            };
-            sw.setOnCheckedChangeListener((v, checked) -> {
-                prefs.edit().putBoolean("enabled_" + id, checked).apply();
-                applyEnabled.run();
-                WatchService.push(this);
-            });
-            applyEnabled.run();
-            card.addView(box);
+        for (String[] cat : categories) {
+            String catKey = cat[0];
+            String catTitle = cat[1];
+            LinearLayout groupCard = card();
+            groupCard.addView(sectionHeader(catTitle));
+            for (String[] t : Config.TRIGGERS) {
+                if (!catKey.equals(t[2])) continue;
+                groupCard.addView(buildTriggerRow(t[0], t[1]));
+            }
+            page.addView(groupCard);
         }
-        page.addView(card);
 
         LinearLayout learn = card();
-        learn.addView(sectionHeader("ボタン学習"));
+        learn.addView(sectionHeader("ハードキー学習（コード自動取得）"));
         learn.addView(label(
-                "カメラコントロールは機種でコードが違うことがある。"
-                + "学習を押してからボタンを押すと、そのコードを記録する。"
-                + "アクションボタンも同じ。", 14f, true));
-        learn.addView(label("現在のコード：アクション="
-                + prefs.getInt("codeSnap", 735)
-                + " / カメラ=" + prefs.getInt("codeCamera", 212), 14f, true));
+                "機種によってボタンコードが異なる場合、「学習」を押してから実機ボタンを1回押すと自動登録される。",
+                13.5f, true));
+        learnedCodesLabel = label("", 13.5f, false);
+        learn.addView(learnedCodesLabel);
+        learn.addView(tonalButton("アクションボタン（Snap Key）を学習", () -> learn("snap")));
         learn.addView(tonalButton("カメラコントロールを学習", () -> learn("camera")));
-        learn.addView(tonalButton("アクションボタンを学習", () -> learn("snap")));
         page.addView(learn);
+    }
+
+    private LinearLayout buildTriggerRow(String id, String triggerName) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(roundBg(pal.cardAlt, 16));
+        box.setPadding(dp(12), dp(10), dp(12), dp(10));
+        LinearLayout.LayoutParams boxLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        boxLp.topMargin = dp(8);
+        box.setLayoutParams(boxLp);
+
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        TextView name = new TextView(this);
+        name.setText(triggerName);
+        name.setTextSize(15f);
+        name.setTypeface(Typeface.DEFAULT_BOLD);
+        name.setTextColor(pal.text);
+        top.addView(name, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        ColorSwitch sw = new ColorSwitch(this, Config.enabled(this, id));
+        top.addView(sw);
+        box.addView(top);
+
+        LinearLayout bottom = new LinearLayout(this);
+        bottom.setOrientation(LinearLayout.HORIZONTAL);
+        bottom.setGravity(Gravity.CENTER_VERTICAL);
+        Button pick = new Button(this);
+        pick.setAllCaps(false);
+        pick.setTextSize(13.5f);
+        pick.setTypeface(Typeface.DEFAULT_BOLD);
+        pick.setTextColor(pal.onPrimaryContainer);
+        pick.setBackground(roundBg(pal.primaryContainer, 14));
+        pick.setText(actionButtonText(id));
+        pick.setOnClickListener(v -> pickAction(id, pick));
+        pick.setOnLongClickListener(v -> {
+            String curAct = Config.action(this, id);
+            if ("app".equals(curAct)) {
+                pickAppForTrigger(id, pick);
+                return true;
+            }
+            if ("url".equals(curAct)) {
+                pickUrlForTrigger(id, pick);
+                return true;
+            }
+            return false;
+        });
+        LinearLayout.LayoutParams pickLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        pickLp.topMargin = dp(8);
+        bottom.addView(pick, pickLp);
+
+        Button test = new Button(this);
+        test.setAllCaps(false);
+        test.setTextSize(13.5f);
+        test.setText("テスト");
+        test.setTextColor(pal.primary);
+        test.setBackground(roundBg(Color.TRANSPARENT, 14, pal.outline));
+        test.setOnClickListener(v -> testTrigger(id));
+        LinearLayout.LayoutParams testLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        testLp.leftMargin = dp(8);
+        testLp.topMargin = dp(8);
+        bottom.addView(test, testLp);
+        box.addView(bottom);
+
+        Runnable applyEnabled = () -> {
+            boolean on = Config.enabled(this, id);
+            box.setAlpha(on ? 1f : 0.52f);
+            pick.setEnabled(on);
+            test.setEnabled(on);
+        };
+        sw.setOnCheckedChangeListener((v, checked) -> {
+            prefs.edit().putBoolean("enabled_" + id, checked).apply();
+            applyEnabled.run();
+            rebuildActiveShortcuts();
+            WatchService.push(this);
+        });
+        applyEnabled.run();
+        return box;
     }
 
     private void testTrigger(String triggerId) {
@@ -825,8 +1005,10 @@ public class MainActivity extends Activity {
         boolean needsShell = "cts".equals(action) || "gemini".equals(action)
                 || "screenshot".equals(action) || "home".equals(action)
                 || "recents".equals(action) || "notifications".equals(action)
-                || "qs".equals(action) || "lock".equals(action);
-        if (needsShell && !WatchService.running) {
+                || "qs".equals(action) || "lock".equals(action)
+                || "dnd_toggle".equals(action) || "rotate_toggle".equals(action)
+                || "last_app".equals(action);
+        if (needsShell && WatchService.service == null) {
             toast("このアクションのテストは、先に開始してShizukuに接続してね");
             return;
         }
@@ -859,13 +1041,16 @@ public class MainActivity extends Activity {
                     String action = Config.ACTIONS[which][0];
                     d.dismiss();
                     if ("app".equals(action)) {
-                        // Only switch to "app" once an app is actually
-                        // picked, so cancelling keeps the old action.
                         pickAppForTrigger(triggerId, pick);
+                        return;
+                    }
+                    if ("url".equals(action)) {
+                        pickUrlForTrigger(triggerId, pick);
                         return;
                     }
                     prefs.edit().putString("action_" + triggerId, action).apply();
                     pick.setText(actionButtonText(triggerId));
+                    rebuildActiveShortcuts();
                     WatchService.push(this);
                 })
                 .show();
@@ -880,13 +1065,47 @@ public class MainActivity extends Activity {
                             .putString("appLabel_" + triggerId, label)
                             .apply();
                     pick.setText(actionButtonText(triggerId));
+                    rebuildActiveShortcuts();
                     WatchService.push(this);
                     toast(label + " を指定した");
                 });
     }
 
+    private void pickUrlForTrigger(String triggerId, Button pick) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(12), dp(20), dp(4));
+        EditText input = new EditText(this);
+        input.setHint("https://example.com や intent://...");
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        input.setText(Config.triggerUrl(this, triggerId));
+        box.addView(input);
+
+        new AlertDialog.Builder(this)
+                .setTitle(Config.triggerLabel(triggerId) + " で開くURL")
+                .setView(box)
+                .setPositiveButton("保存", (d, w) -> {
+                    String url = input.getText().toString().trim();
+                    if (url.isEmpty()) {
+                        toast("URLが空だよ");
+                        return;
+                    }
+                    if (!url.contains("://")) url = "https://" + url;
+                    prefs.edit()
+                            .putString("action_" + triggerId, "url")
+                            .putString("url_" + triggerId, url)
+                            .apply();
+                    pick.setText(actionButtonText(triggerId));
+                    rebuildActiveShortcuts();
+                    WatchService.push(this);
+                    toast("URLを設定した");
+                })
+                .setNegativeButton("キャンセル", null)
+                .show();
+    }
+
     private void learn(String target) {
-        if (!WatchService.running) {
+        if (WatchService.service == null) {
             toast("先に開始してShizukuに接続してね");
             return;
         }
@@ -894,12 +1113,12 @@ public class MainActivity extends Activity {
                 .setAction(WatchService.ACTION_LEARN)
                 .putExtra(WatchService.EXTRA_TARGET, target);
         startService(i);
-        toast("ボタンを1回押してね");
+        toast("対象ボタンを1回押してね");
     }
 
     private void buildDiag(LinearLayout page) {
         LinearLayout card = card();
-        card.addView(sectionHeader("診断"));
+        card.addView(sectionHeader("診断ログ"));
         diagView = label("", 12f, true);
         diagView.setTypeface(Typeface.MONOSPACE);
         card.addView(diagView);
@@ -933,27 +1152,51 @@ public class MainActivity extends Activity {
     }
 
     private void buildSettings(LinearLayout page) {
+        // Smart Protection & Exclusions
+        LinearLayout smartCard = card();
+        smartCard.addView(sectionHeader("誤動作防止・スマート制御"));
+        smartCard.addView(switchRow("pocketGuard", true,
+                "ポケット誤動作防止（近接センサー）",
+                "ポケットやバッグの中で遮蔽されている間は物理キーを無効化"));
+        smartCard.addView(switchRow("screenOffKeys", true,
+                "画面消灯中も物理キーを有効化",
+                "OFFにするとスリープ中のアクションボタン・カメラボタン誤爆を防ぐ"));
+
+        excludedAppsLabel = label("", 13.5f, false);
+        updateExcludedAppsLabel();
+        smartCard.addView(excludedAppsLabel);
+        smartCard.addView(tonalButton("除外アプリを選択（ゲーム・カメラ等）",
+                this::pickExcludedAppsDialog));
+        page.addView(smartCard);
+
+        // Haptics & Timing
         LinearLayout card = card();
-        card.addView(sectionHeader("設定"));
-        card.addView(switchRow("vibrate", true, "発動時に振動"));
-        card.addView(sliderRow("vibrateMs", 30, 10, 150, "振動の長さ", "ms"));
-        card.addView(switchRow("autoStart", false, "再起動後に自動開始（Shizuku再起動後）"));
+        card.addView(sectionHeader("触覚フィードバック・判定タイミング"));
+        card.addView(switchRow("vibrate", true, "発動時にバイブレーション", null));
+
+        hapticStyleLabel = label("", 13.5f, false);
+        updateHapticStyleLabel();
+        card.addView(hapticStyleLabel);
+        card.addView(tonalButton("振動パターンを選択", this::pickHapticStyle));
+
+        card.addView(sliderRow("vibrateMs", 28, 10, 150, "振動の長さ", "ms"));
         card.addView(sliderRow("navHoldMs", 350, 200, 800, "ナビバー長押し判定", "ms"));
         card.addView(sliderRow("longMs", 500, 300, 1000, "ボタン長押し判定", "ms"));
         card.addView(sliderRow("doubleMs", 350, 200, 600, "2回押しの間隔", "ms"));
         card.addView(sliderRow("cooldownMs", 0, 0, 1500,
-                "誤爆防止クールダウン（0で無効）", "ms"));
+                "連続発動クールダウン（0で無効）", "ms"));
+        card.addView(switchRow("autoStart", false,
+                "再起動後に自動開始（Shizuku再起動後）", null));
         page.addView(card);
 
+        // Default App
         LinearLayout appCard = card();
         appCard.addView(sectionHeader("指定アプリ（既定）"));
         appCard.addView(label(
-                "開くアプリはトリガーごとに選べる（トリガータブで"
-                + "「指定アプリを開く」を選ぶ）。ここは、トリガー側で"
-                + "未選択のときに使う既定のアプリ。", 14f, true));
+                "トリガー側で個別アプリが未選択のときに使う既定のアプリ。", 13.5f, true));
         String label = prefs.getString("customAppLabel", "");
         defaultAppLabel = label(label == null || label.isEmpty()
-                ? "既定：未選択" : "既定：" + label, 14f, true);
+                ? "既定：未選択" : "既定：" + label, 13.5f, false);
         appCard.addView(defaultAppLabel);
         appCard.addView(tonalButton("既定のアプリを選ぶ", () ->
                 pickAppDialog("既定で開くアプリ",
@@ -965,41 +1208,159 @@ public class MainActivity extends Activity {
                             if (defaultAppLabel != null) {
                                 defaultAppLabel.setText("既定：" + appLabel);
                             }
+                            rebuildActiveShortcuts();
                             toast(appLabel + " を既定にした");
                         })));
         page.addView(appCard);
 
+        // Backup
         LinearLayout backup = card();
         backup.addView(sectionHeader("設定の書き出し / 読み込み"));
         backup.addView(label(
-                "設定をJSONでクリップボードへ書き出す／クリップボードから"
-                + "読み込む。機種変更や初期化の前にどうぞ。", 14f, true));
+                "設定をJSONでクリップボードへ書き出す／クリップボードから読み込む。", 13.5f, true));
         backup.addView(tonalButton("設定を書き出す（コピー）", this::exportSettings));
         backup.addView(tonalButton("設定を読み込む（貼り付け）", this::importSettings));
         backup.addView(outlinedButton("設定を初期状態に戻す", this::resetSettings));
         page.addView(backup);
-
-        LinearLayout about = card();
-        about.addView(sectionHeader("注意"));
-        about.addView(label(
-                "・かこって検索はGoogleアプリ側の有効化状態に依存する。"
-                + "開かない場合は診断タブの結果を見てね。\n"
-                + "・電源長押しは小布と競合する。ColorOS設定で電源長押しを"
-                + "変えられる場合はそちらも確認。\n"
-                + "・カメラコントロールのスライド（ズーム）は対象外、押しだけ。", 14f, true));
-        page.addView(about);
 
         LinearLayout credits = card();
         credits.addView(sectionHeader("クレジット"));
         credits.addView(label(
                 "Shizuku（RikkaApps）— Apache License 2.0\n"
                 + "AndroidLiquidGlassView（Donny Yang）— MIT License\n"
-                + "かこって検索の呼び出し方式は MiCTS（parallelcc、GPL-3.0）の"
-                + "公開情報を参照（コードは含まない）\n"
-                + "Snap Keyのログ検知は SnapKey Mapper（Damien-llado、MIT）の"
-                + "公開情報を参照\n"
-                + "UIは OriginOS-MEMC（自作）から移植", 13f, true));
+                + "かこって検索の呼び出し方式は MiCTS（parallelcc、GPL-3.0）の公開情報を参照\n"
+                + "Snap Keyのログ検知は SnapKey Mapper（Damien-llado、MIT）の公開情報を参照",
+                12.5f, true));
         page.addView(credits);
+    }
+
+    private void updateExcludedAppsLabel() {
+        if (excludedAppsLabel == null) return;
+        Set<String> set = Config.excludedPackages(this);
+        excludedAppsLabel.setText(set.isEmpty()
+                ? "除外アプリ：なし（全アプリで動作）"
+                : "除外アプリ：" + set.size() + "件のアプリ起動中はトリガーを自動停止");
+    }
+
+    private void updateHapticStyleLabel() {
+        if (hapticStyleLabel == null) return;
+        int idx = clampInt(prefs.getInt("hapticStyle", 0), 0, Config.HAPTIC_STYLES.length - 1);
+        hapticStyleLabel.setText("振動パターン：" + Config.HAPTIC_STYLES[idx]);
+    }
+
+    private void pickHapticStyle() {
+        int cur = clampInt(prefs.getInt("hapticStyle", 0), 0, Config.HAPTIC_STYLES.length - 1);
+        new AlertDialog.Builder(this)
+                .setTitle("触覚フィードバックのパターン")
+                .setSingleChoiceItems(Config.HAPTIC_STYLES, cur, (d, which) -> {
+                    prefs.edit().putInt("hapticStyle", which).apply();
+                    updateHapticStyleLabel();
+                    d.dismiss();
+                })
+                .show();
+    }
+
+    private void pickExcludedAppsDialog() {
+        toast("アプリ一覧を読み込み中…");
+        new Thread(() -> {
+            List<AppEntry> all = loadApps();
+            handler.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                showExcludedAppsDialog(all);
+            });
+        }).start();
+    }
+
+    private void showExcludedAppsDialog(List<AppEntry> all) {
+        Set<String> selected = new LinkedHashSet<>(Config.excludedPackages(this));
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(16), dp(8), dp(16), 0);
+        EditText search = new EditText(this);
+        search.setHint("除外するアプリ名で検索");
+        search.setSingleLine(true);
+        box.addView(search);
+
+        ListView list = new ListView(this);
+        List<AppEntry> filtered = new ArrayList<>(all);
+        BaseAdapter adapter = new BaseAdapter() {
+            @Override public int getCount() { return filtered.size(); }
+            @Override public Object getItem(int i) { return filtered.get(i); }
+            @Override public long getItemId(int i) { return i; }
+            @Override public View getView(int i, View convert, ViewGroup parent) {
+                LinearLayout row;
+                ImageView iconView;
+                TextView labelView;
+                CheckBox cb;
+                if (convert instanceof LinearLayout) {
+                    row = (LinearLayout) convert;
+                    iconView = (ImageView) row.getChildAt(0);
+                    labelView = (TextView) row.getChildAt(1);
+                    cb = (CheckBox) row.getChildAt(2);
+                } else {
+                    row = new LinearLayout(MainActivity.this);
+                    row.setOrientation(LinearLayout.HORIZONTAL);
+                    row.setGravity(Gravity.CENTER_VERTICAL);
+                    row.setPadding(dp(4), dp(8), dp(4), dp(8));
+                    iconView = new ImageView(MainActivity.this);
+                    row.addView(iconView, new LinearLayout.LayoutParams(dp(36), dp(36)));
+                    labelView = new TextView(MainActivity.this);
+                    labelView.setTextSize(14.5f);
+                    labelView.setTextColor(pal.text);
+                    labelView.setPadding(dp(12), 0, dp(8), 0);
+                    row.addView(labelView, new LinearLayout.LayoutParams(
+                            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                    cb = new CheckBox(MainActivity.this);
+                    cb.setClickable(false);
+                    cb.setFocusable(false);
+                    row.addView(cb);
+                }
+                AppEntry e = filtered.get(i);
+                iconView.setImageDrawable(e.icon);
+                labelView.setText(e.label);
+                cb.setChecked(selected.contains(e.pkg));
+                return row;
+            }
+        };
+        list.setAdapter(adapter);
+        box.addView(list, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(400)));
+
+        search.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence c, int a, int b, int d) {}
+            @Override public void onTextChanged(CharSequence c, int a, int b, int d) {
+                String q = c.toString().trim().toLowerCase(java.util.Locale.ROOT);
+                filtered.clear();
+                for (AppEntry e : all) {
+                    if (q.isEmpty()
+                            || e.label.toLowerCase(java.util.Locale.ROOT).contains(q)
+                            || e.pkg.toLowerCase(java.util.Locale.ROOT).contains(q)) {
+                        filtered.add(e);
+                    }
+                }
+                adapter.notifyDataSetChanged();
+            }
+            @Override public void afterTextChanged(Editable e) {}
+        });
+
+        list.setOnItemClickListener((parent, view, pos, id) -> {
+            AppEntry e = filtered.get(pos);
+            if (selected.contains(e.pkg)) selected.remove(e.pkg);
+            else selected.add(e.pkg);
+            adapter.notifyDataSetChanged();
+        });
+
+        new AlertDialog.Builder(this)
+                .setTitle("除外アプリの選択")
+                .setView(box)
+                .setPositiveButton("保存", (d, w) -> {
+                    Config.setExcludedPackages(this, selected);
+                    updateExcludedAppsLabel();
+                    WatchService.push(this);
+                    toast("除外アプリを保存した（" + selected.size() + "件）");
+                })
+                .setNegativeButton("キャンセル", null)
+                .show();
     }
 
     // ---- searchable app picker ----
@@ -1047,8 +1408,6 @@ public class MainActivity extends Activity {
         new Thread(() -> {
             List<AppEntry> all = loadApps();
             handler.post(() -> {
-                // The list loads in the background; the activity may be gone
-                // by then and showing a dialog would crash (BadToken).
                 if (isFinishing() || isDestroyed()) return;
                 showAppDialog(title, currentPkg, all, cb);
             });
@@ -1159,7 +1518,7 @@ public class MainActivity extends Activity {
         try {
             JSONObject root = new JSONObject();
             root.put("app", "ColorKeys");
-            root.put("version", 1);
+            root.put("version", 2);
             JSONObject values = new JSONObject();
             for (java.util.Map.Entry<String, ?> e : prefs.getAll().entrySet()) {
                 if (!isRuntimeKey(e.getKey())) values.put(e.getKey(), e.getValue());
@@ -1199,9 +1558,6 @@ public class MainActivity extends Activity {
             toast("読み込みに失敗: JSONとして読めない");
             return;
         }
-        // Keep only known keys with the right type (numbers clamped to the
-        // slider ranges). A wrong type used to be stored as-is and made the
-        // app crash on every launch (ClassCastException in getBoolean etc.).
         final JSONObject clean = new JSONObject();
         java.util.Iterator<String> keys = values.keys();
         while (keys.hasNext()) {
@@ -1310,20 +1666,15 @@ public class MainActivity extends Activity {
     }
 
     private void toggleRunning() {
-        if (WatchService.running) {
+        if (WatchService.running || WatchService.waiting) {
             WatchService.send(this, WatchService.ACTION_STOP);
         } else if (shizukuUp() && !shizukuGranted()) {
-            // Permission dialog only works while the binder is up; the
-            // result listener starts the service once granted.
             startAfterGrant = true;
             try { Shizuku.requestPermission(1); } catch (Throwable t) {
                 startAfterGrant = false;
                 toast("Shizukuの許可を出せなかった: " + t.getMessage());
             }
         } else {
-            // Binder not received yet is not proof Shizuku is stopped: it
-            // arrives asynchronously. Start anyway; WatchService waits up
-            // to 60s for it and reports if it never comes.
             WatchService.send(this, WatchService.ACTION_START);
             if (!shizukuUp()) toast("Shizukuの検知を待っている…（起動してなければ先に起動してね）");
         }
@@ -1363,6 +1714,15 @@ public class MainActivity extends Activity {
         if (heroTitle == null) return;
         boolean running = WatchService.running;
         heroTitle.setText(running ? "稼働中" : "停止中");
+        if (heroDot != null) {
+            heroDot.setTextColor(running ? pal.ok : pal.textSub);
+        }
+        if (heroStatusChip != null) {
+            heroStatusChip.setText(running ? "● LIVE" : "● OFF");
+            heroStatusChip.setTextColor(running ? pal.ok : pal.textSub);
+            heroStatusChip.setBackground(roundBg(
+                    running ? alpha(pal.ok, 34) : pal.cardAlt, 24));
+        }
         String shizuku;
         if (shizukuUp()) {
             String extra = "";
@@ -1377,6 +1737,11 @@ public class MainActivity extends Activity {
                 ? "" : "\n最後のトリガー: " + WatchService.lastTrigger;
         heroSub.setText(WatchService.message + "\n" + shizuku + last);
         toggleBtn.setText(running ? "停止" : "開始");
+        if (learnedCodesLabel != null) {
+            learnedCodesLabel.setText("現在のキーコード：アクション="
+                    + prefs.getInt("codeSnap", 735)
+                    + " / カメラ=" + prefs.getInt("codeCamera", 212));
+        }
         if (setupStatus != null) {
             PowerManager pm = getSystemService(PowerManager.class);
             boolean batteryOk = pm != null

@@ -4,6 +4,7 @@ import android.os.Bundle;
 import android.os.IBinder;
 import android.os.RemoteException;
 import android.os.SystemClock;
+import android.view.Surface;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
@@ -11,32 +12,25 @@ import java.io.InputStreamReader;
 import java.lang.reflect.Method;
 import java.text.SimpleDateFormat;
 import java.util.ArrayDeque;
+import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
  * Runs in the Shizuku shell process (uid 2000).
- *
- * Input handling is OBSERVE-ONLY: /dev/input nodes are opened read-only
- * and never grabbed (no EVIOCGRAB), and no overlay intercepts touches.
- * A normal tap on the navigation bar therefore reaches ColorOS exactly
- * as usual; we only notice when a finger stays still on the bar long
- * enough to count as a hold, and then fire the assigned action in
- * addition. The same applies to hardware keys: the system still sees
- * every press (power still toggles the screen, etc.).
- *
- * Circle to Search is triggered through the voiceinteraction service
- * (the public MiCTS route): showSessionFromSession with the omni
- * entry point bundle, flags 7 (assist + screenshot + gesture source).
+ * Observe-only input handling (no EVIOCGRAB, no overlay).
  */
 public class KeyService extends IKeyService.Stub {
 
@@ -45,12 +39,20 @@ public class KeyService extends IKeyService.Stub {
     private static final int ABS_MT_POSITION_X = 0x35;
     private static final int ABS_MT_POSITION_Y = 0x36;
     private static final int ABS_MT_TRACKING_ID = 0x39;
+    private static final int KEY_VOLUMEDOWN = 114;
+    private static final int KEY_VOLUMEUP = 115;
     private static final int KEY_POWER = 116;
 
     private volatile boolean alive = true;
     private volatile IActionCallback callback;
     private IBinder.DeathRecipient callbackDeath;
     private volatile String learnTarget = null;
+
+    // display state pushed from WatchService
+    private volatile int displayRotation = Surface.ROTATION_0;
+    private volatile boolean screenInteractive = true;
+    private volatile boolean pocketNear = false;
+    private volatile long learnArmedAt = 0;
 
     // config (pushed from the app)
     private volatile int codeSnap = 735;
@@ -59,6 +61,8 @@ public class KeyService extends IKeyService.Stub {
     private volatile int longMs = 500;
     private volatile int doubleMs = 350;
     private volatile int cooldownMs = 0;
+    private volatile boolean screenOffKeys = true;
+    private volatile Set<String> excludedPkgs = Collections.emptySet();
     private volatile JSONObject actions = new JSONObject();
     private final Map<String, Long> lastFiredAt = new HashMap<>();
 
@@ -69,8 +73,6 @@ public class KeyService extends IKeyService.Stub {
                 return t;
             });
 
-    // Actions run here, never on a reader/timer thread or under a key
-    // lock, so a slow binder call cannot stall input handling.
     private final ExecutorService dispatcher =
             Executors.newSingleThreadExecutor(r -> {
                 Thread t = new Thread(r, "ck-fire");
@@ -78,7 +80,6 @@ public class KeyService extends IKeyService.Stub {
                 return t;
             });
 
-    // path -> reader running; path -> earliest retry time after a failure
     private final Map<String, Boolean> activeReaders = new ConcurrentHashMap<>();
     private final Map<String, Long> retryAfter = new ConcurrentHashMap<>();
     private final Map<String, String> deviceLines = new ConcurrentHashMap<>();
@@ -99,28 +100,50 @@ public class KeyService extends IKeyService.Stub {
         lt.start();
     }
 
+    private static int clamp(int v, int lo, int hi) {
+        return Math.max(lo, Math.min(hi, v));
+    }
+
     // ---------- AIDL ----------
 
     @Override public void configure(String json) {
         try {
             JSONObject o = new JSONObject(json);
-            codeSnap = o.optInt("codeSnap", codeSnap);
-            codeCamera = o.optInt("codeCamera", codeCamera);
-            navHoldMs = o.optInt("navHoldMs", navHoldMs);
-            longMs = o.optInt("longMs", longMs);
-            doubleMs = o.optInt("doubleMs", doubleMs);
-            cooldownMs = o.optInt("cooldownMs", cooldownMs);
+            codeSnap = clamp(o.optInt("codeSnap", codeSnap), 1, 0x2ff);
+            codeCamera = clamp(o.optInt("codeCamera", codeCamera), 1, 0x2ff);
+            navHoldMs = clamp(o.optInt("navHoldMs", navHoldMs), 200, 800);
+            longMs = clamp(o.optInt("longMs", longMs), 300, 1000);
+            doubleMs = clamp(o.optInt("doubleMs", doubleMs), 200, 600);
+            cooldownMs = clamp(o.optInt("cooldownMs", cooldownMs), 0, 1500);
+            screenOffKeys = o.optBoolean("screenOffKeys", screenOffKeys);
+            if (o.has("excludedPkgs")) {
+                JSONArray arr = o.getJSONArray("excludedPkgs");
+                Set<String> set = new HashSet<>();
+                for (int i = 0; i < arr.length(); i++) {
+                    String p = arr.optString(i, "");
+                    if (!p.isEmpty()) set.add(p);
+                }
+                excludedPkgs = Collections.unmodifiableSet(set);
+            }
             if (o.has("actions")) actions = o.getJSONObject("actions");
             log("configure snap=" + codeSnap + " camera=" + codeCamera
-                    + " navHold=" + navHoldMs + "ms");
+                    + " navHold=" + navHoldMs + "ms excluded=" + excludedPkgs.size());
         } catch (Exception e) {
             log("configure error: " + e);
         }
     }
 
+    @Override public void setDisplayState(int rotation, boolean screenOn, boolean near) {
+        displayRotation = rotation;
+        screenInteractive = screenOn;
+        pocketNear = near;
+    }
+
     @Override public String status() {
         StringBuilder sb = new StringBuilder();
         sb.append("shell uid=").append(android.os.Process.myUid()).append('\n');
+        sb.append("display: rot=").append(displayRotation)
+          .append(" screenOn=").append(screenInteractive).append('\n');
         sb.append("devices:\n").append(devicesInfo).append('\n');
         sb.append("かこって検索: ").append(lastCts).append('\n');
         sb.append("--- recent ---\n");
@@ -148,12 +171,13 @@ public class KeyService extends IKeyService.Stub {
             cb.asBinder().linkToDeath(dr, 0);
             callbackDeath = dr;
         } catch (RemoteException e) {
-            callback = null; // already dead
+            callback = null;
         }
     }
 
     @Override public void learn(String target) {
         learnTarget = target;
+        learnArmedAt = SystemClock.elapsedRealtime();
         log("learn armed: " + target + " (次のキー押下を記録)");
     }
 
@@ -163,17 +187,26 @@ public class KeyService extends IKeyService.Stub {
     @Override public String shell(String cmd) {
         Process p = null;
         try {
-            // stderr merged so a chatty command cannot fill an unread pipe
-            // and hang; the process is always destroyed afterwards.
             p = new ProcessBuilder("sh", "-c", cmd).redirectErrorStream(true).start();
             StringBuilder sb = new StringBuilder();
-            try (BufferedReader r = new BufferedReader(
-                    new InputStreamReader(p.getInputStream()))) {
-                String line;
-                while ((line = r.readLine()) != null) sb.append(line).append('\n');
+            final Process proc = p;
+            Thread reader = new Thread(() -> {
+                try (BufferedReader r = new BufferedReader(
+                        new InputStreamReader(proc.getInputStream()))) {
+                    String line;
+                    while ((line = r.readLine()) != null) {
+                        synchronized (sb) { sb.append(line).append('\n'); }
+                    }
+                } catch (Exception ignored) {}
+            });
+            reader.setDaemon(true);
+            reader.start();
+            if (!p.waitFor(3, TimeUnit.SECONDS)) {
+                p.destroyForcibly();
+                log("shell timeout: " + cmd);
             }
-            p.waitFor(5, TimeUnit.SECONDS);
-            return sb.toString().trim();
+            reader.join(500);
+            synchronized (sb) { return sb.toString().trim(); }
         } catch (Exception e) {
             return "error: " + e;
         } finally {
@@ -201,12 +234,6 @@ public class KeyService extends IKeyService.Stub {
 
     // ---------- device discovery / readers ----------
 
-    /**
-     * Keeps one reader per /dev/input node. Rescans periodically so a node
-     * that disappears and comes back (touch IC re-probed after sleep, a
-     * reader that hit a read error) gets a fresh reader instead of staying
-     * dead until the service restarts.
-     */
     private void scanLoop() {
         boolean first = true;
         while (alive) {
@@ -242,7 +269,6 @@ public class KeyService extends IKeyService.Stub {
         devicesInfo = info.length() == 0 ? "入力デバイスなし" : info.toString().trim();
     }
 
-    /** Parse `getevent -lp` for ABS_MT_POSITION_X/Y max values. */
     private int[] queryAbsMax(String path) {
         int maxX = 0, maxY = 0;
         Process p = null;
@@ -309,9 +335,6 @@ public class KeyService extends IKeyService.Stub {
                 log("reader stopped " + path + ": " + e.getMessage());
             }
         } finally {
-            // A node that worked for a while gets retried soon (it vanished
-            // or errored after sleep); one that fails at once or cannot be
-            // opened is retried rarely, so it cannot spin.
             long now = SystemClock.elapsedRealtime();
             long delay = !opened ? 60000 : (now - openedAt > 10000 ? 1000 : 30000);
             retryAfter.put(path, now + delay);
@@ -330,7 +353,7 @@ public class KeyService extends IKeyService.Stub {
                 | ((b[o + 2] & 0xff) << 16) | (b[o + 3] << 24);
     }
 
-    // ---------- navigation-bar hold (observe only) ----------
+    // ---------- navigation-bar hold & double-tap (orientation-aware) ----------
 
     private final class TouchState {
         private final int maxX, maxY;
@@ -351,6 +374,22 @@ public class KeyService extends IKeyService.Stub {
             java.util.Arrays.fill(ids, -1);
         }
 
+        private boolean isPointOnGestureBar(int x, int y, int rot) {
+            switch (rot) {
+                case Surface.ROTATION_90:
+                    // Landscape (top on left): physical bottom edge is raw maxX
+                    return x >= maxX * 0.91f && y >= maxY * 0.20f && y <= maxY * 0.80f;
+                case Surface.ROTATION_270:
+                    // Landscape (top on right): physical bottom edge is raw x=0
+                    return x <= maxX * 0.09f && y >= maxY * 0.20f && y <= maxY * 0.80f;
+                case Surface.ROTATION_180:
+                    return y <= maxY * 0.04f && x >= maxX * 0.20f && x <= maxX * 0.80f;
+                case Surface.ROTATION_0:
+                default:
+                    return y >= maxY * 0.96f && x >= maxX * 0.20f && x <= maxX * 0.80f;
+            }
+        }
+
         synchronized void onAbs(int code, int value) {
             switch (code) {
                 case ABS_MT_SLOT:
@@ -359,22 +398,25 @@ public class KeyService extends IKeyService.Stub {
                 case ABS_MT_TRACKING_ID:
                     ids[slot] = value;
                     if (value >= 0) {
+                        if (!screenInteractive) {
+                            downAt = 0;
+                            cancelled = true;
+                            return;
+                        }
                         if (fingerCount() == 1) {
                             downAt = SystemClock.elapsedRealtime();
                             startX = -1; startY = -1;
                             fired = false; cancelled = false; onBar = false;
                         } else {
-                            cancelled = true; // second finger: not a nav hold
+                            cancelled = true;
                         }
                     } else if (fingerCount() == 0) {
-                        // Lifted. A plain tap has already passed through
-                        // to ColorOS untouched; we only count short,
-                        // still taps on the bar toward a double-tap.
                         long now = SystemClock.elapsedRealtime();
+                        long maxTapMs = 350L;
                         boolean tap = downAt != 0 && onBar && !fired && !cancelled
-                                && now - downAt < 300;
+                                && (now - downAt) < maxTapMs;
                         downAt = 0;
-                        if (tap) {
+                        if (tap && assigned("nav_double")) {
                             if (now - lastTapUpAt <= 450) {
                                 lastTapUpAt = 0;
                                 log("nav double tap fired");
@@ -398,36 +440,33 @@ public class KeyService extends IKeyService.Stub {
 
         synchronized void onFrame() {
             if (downAt == 0 || fired || cancelled) return;
-            if (fingerCount() != 1) { cancelled = true; return; }
+            if (!screenInteractive || fingerCount() != 1) { cancelled = true; return; }
             int s = -1;
             for (int i = 0; i < ids.length; i++) if (ids[i] >= 0) { s = i; break; }
             if (s < 0) return;
             int x = xs[s], y = ys[s];
+            int rot = displayRotation;
             if (startX < 0) {
                 startX = x; startY = y;
-                // Candidate only if the touch STARTS on the gesture bar:
-                // bottom strip, away from the corners. Anything else is
-                // ordinary navigation and we never touch it.
-                onBar = y >= maxY * 0.96f
-                        && x >= maxX * 0.20f && x <= maxX * 0.80f;
-                if (!onBar) { cancelled = true; return; }
+                onBar = isPointOnGestureBar(x, y, rot);
+                if (!onBar || !assigned("nav_hold")) {
+                    if (!onBar) cancelled = true;
+                    return;
+                }
                 final long myDown = downAt;
-                timer.schedule(new Runnable() {
-                    @Override public void run() {
-                        synchronized (TouchState.this) {
-                            if (downAt != myDown || fired || cancelled) return;
-                            fired = true;
-                        }
-                        log("nav hold fired");
-                        fireTrigger("nav_hold");
+                timer.schedule(() -> {
+                    synchronized (TouchState.this) {
+                        if (downAt != myDown || fired || cancelled || !screenInteractive) return;
+                        fired = true;
                     }
+                    log("nav hold fired (rot=" + rot + ")");
+                    fireTrigger("nav_hold");
                 }, navHoldMs, TimeUnit.MILLISECONDS);
                 return;
             }
-            // Moved = swipe (home / recents / app switch). Cancel so the
-            // hold action never fights normal navigation gestures.
-            if (Math.abs(x - startX) > maxX * 0.02f
-                    || Math.abs(y - startY) > maxY * 0.01f) {
+            float tolX = maxX * 0.025f;
+            float tolY = maxY * 0.012f;
+            if (Math.abs(x - startX) > tolX || Math.abs(y - startY) > tolY) {
                 cancelled = true;
             }
         }
@@ -439,15 +478,17 @@ public class KeyService extends IKeyService.Stub {
         long downAt = 0;
         long lastUpAt = 0;
         boolean longFired = false;
-        boolean singlePending = false; // first press done, waiting for a second
-        boolean secondPress = false;   // current press is the 2nd of a double
-        int token = 0;                 // bumps to cancel a scheduled single
+        boolean singlePending = false;
+        boolean secondPress = false;
+        int token = 0;
     }
 
     private final Map<Integer, KeyState> keyStates = new HashMap<>();
 
     private String prefixFor(int code) {
         if (code == KEY_POWER) return "power";
+        if (code == KEY_VOLUMEUP) return "vol_up";
+        if (code == KEY_VOLUMEDOWN) return "vol_down";
         if (code == codeSnap) return "snap";
         if (code == codeCamera) return "camera";
         return null;
@@ -458,11 +499,13 @@ public class KeyService extends IKeyService.Stub {
     }
 
     private void onKey(String path, int code, int value, boolean fromTouch) {
-        if (value != 0 && value != 1) return; // ignore autorepeat (2)
-        // Touchscreens report BTN_TOUCH / BTN_TOOL_* (0x140-0x14f) on every
-        // touch; they must never be learned or logged as button presses.
+        if (value != 0 && value != 1) return;
         boolean touchKey = fromTouch || (code >= 0x140 && code <= 0x14f);
         if (value == 1 && learnTarget != null && !touchKey) {
+            if (SystemClock.elapsedRealtime() - learnArmedAt > 30000) {
+                learnTarget = null;
+                log("learn expired");
+            } else {
             String target = learnTarget;
             learnTarget = null;
             log("learned " + target + " code=" + code + " (" + path + ")");
@@ -471,13 +514,17 @@ public class KeyService extends IKeyService.Stub {
                 try { cb.onLearned(target, code); } catch (RemoteException ignored) {}
             }
             return;
+            }
         }
         String prefix = prefixFor(code);
         if (prefix == null) {
             if (value == 1 && !touchKey) log("key down code=" + code + " (" + path + ")");
             return;
         }
-        if ("snap".equals(prefix)) lastSnapInputAt = SystemClock.elapsedRealtime();
+        // Only record raw /dev/input timestamp so logcat ACTION_UP isn't dropped
+        if ("snap".equals(prefix) && !"logcat".equals(path)) {
+            lastSnapInputAt = SystemClock.elapsedRealtime();
+        }
         long now = SystemClock.elapsedRealtime();
         KeyState st;
         synchronized (keyStates) {
@@ -487,11 +534,9 @@ public class KeyService extends IKeyService.Stub {
             synchronized (st) {
                 st.downAt = now;
                 st.longFired = false;
-                // Decide "second press of a double" on the second DOWN, so a
-                // slow second press is not split into two singles.
                 if (st.singlePending && now - st.lastUpAt <= doubleMs) {
                     st.singlePending = false;
-                    st.token++; // cancel the pending single
+                    st.token++;
                     st.secondPress = true;
                 } else {
                     st.secondPress = false;
@@ -502,27 +547,28 @@ public class KeyService extends IKeyService.Stub {
                 boolean firstTapToo;
                 synchronized (st) {
                     if (st.downAt != myDown || st.longFired) return;
-                    // Long not assigned: let the release count as a press.
                     if (!assigned(prefix + "_long")) return;
                     st.longFired = true;
                     firstTapToo = st.secondPress;
                     st.secondPress = false;
                 }
-                if (firstTapToo) fireTrigger(prefix + "_single");
+                if (firstTapToo && assigned(prefix + "_single")) {
+                    fireTrigger(prefix + "_single");
+                }
                 fireTrigger(prefix + "_long");
             }, longMs, TimeUnit.MILLISECONDS);
         } else {
             String fire = null;
             synchronized (st) {
-                if (st.downAt == 0) return; // stray UP (no DOWN seen)
+                if (st.downAt == 0) return;
                 boolean wasLong = st.longFired;
                 st.downAt = 0;
                 if (wasLong) return;
                 if (st.secondPress) {
                     st.secondPress = false;
-                    fire = prefix + "_double";
+                    if (assigned(prefix + "_double")) fire = prefix + "_double";
                 } else if (!assigned(prefix + "_double")) {
-                    fire = prefix + "_single";
+                    if (assigned(prefix + "_single")) fire = prefix + "_single";
                 } else {
                     st.singlePending = true;
                     st.lastUpAt = now;
@@ -532,7 +578,9 @@ public class KeyService extends IKeyService.Stub {
                             if (st.token != token || !st.singlePending) return;
                             st.singlePending = false;
                         }
-                        fireTrigger(prefix + "_single");
+                        if (assigned(prefix + "_single")) {
+                            fireTrigger(prefix + "_single");
+                        }
                     }, doubleMs, TimeUnit.MILLISECONDS);
                 }
             }
@@ -540,18 +588,11 @@ public class KeyService extends IKeyService.Stub {
         }
     }
 
-    /**
-     * Fallback for the Snap Key: ColorOS logs KEYCODE_ACTION_BUTTON_CLICK
-     * on every press (publicly documented by SnapKey Mapper). If the raw
-     * input node already delivered the press, the log line is ignored.
-     */
     private void logcatSnapWatcher() {
         boolean failLogged = false;
         while (alive) {
             Process p = null;
             try {
-                // Start from "now": "-T 1" replayed the last old line, which
-                // fired a phantom Snap press on every service start.
                 long nowMs = System.currentTimeMillis();
                 String since = String.format(Locale.US, "%d.%03d", nowMs / 1000, nowMs % 1000);
                 p = new ProcessBuilder("logcat", "-v", "brief", "-T", since,
@@ -562,12 +603,12 @@ public class KeyService extends IKeyService.Stub {
                     String line;
                     while (alive && (line = r.readLine()) != null) {
                         if (!line.contains("KEYCODE_ACTION_BUTTON_CLICK")) continue;
+                        if (SystemClock.elapsedRealtime() - lastSnapInputAt < 1000) continue;
                         if (line.contains("ACTION_DOWN")) {
-                            if (SystemClock.elapsedRealtime() - lastSnapInputAt < 1000) continue;
                             log("snap via logcat (down)");
                             onKey("logcat", codeSnap, 1, false);
                         } else if (line.contains("ACTION_UP")) {
-                            if (SystemClock.elapsedRealtime() - lastSnapInputAt < 1000) continue;
+                            log("snap via logcat (up)");
                             onKey("logcat", codeSnap, 0, false);
                         }
                     }
@@ -580,25 +621,50 @@ public class KeyService extends IKeyService.Stub {
             } finally {
                 if (p != null) p.destroy();
             }
-            // logcat exited (logd restart etc.): restart instead of giving up.
             if (!alive) break;
             try { Thread.sleep(3000); } catch (InterruptedException e) { return; }
         }
     }
 
-    // ---------- trigger dispatch ----------
+    // ---------- trigger dispatch & foreground app exclusion ----------
+
+    private String foregroundPackage() {
+        String out = shell("dumpsys activity activities | grep -E 'topResumedActivity=|mResumedActivity=' | head -n 1");
+        int start = out.indexOf('{');
+        int slash = out.indexOf('/', start + 1);
+        if (start >= 0 && slash > start) {
+            String inner = out.substring(start + 1, slash).trim();
+            int sp = inner.lastIndexOf(' ');
+            return sp >= 0 ? inner.substring(sp + 1) : inner;
+        }
+        return "";
+    }
 
     private void fireTrigger(String triggerId) {
         try {
             dispatcher.execute(() -> doFire(triggerId));
-        } catch (RejectedExecutionException ignored) {
-            // service is being destroyed
-        }
+        } catch (RejectedExecutionException ignored) {}
     }
 
     private void doFire(String triggerId) {
         String action = actions.optString(triggerId, "none");
         if ("none".equals(action)) return;
+        if (pocketNear && !triggerId.startsWith("nav_")) {
+            log("trigger " + triggerId + " suppressed (pocket guard)");
+            return;
+        }
+        if (!screenInteractive && !screenOffKeys && !triggerId.startsWith("nav_")) {
+            log("trigger " + triggerId + " suppressed (screen off)");
+            return;
+        }
+        Set<String> excl = excludedPkgs;
+        if (!excl.isEmpty()) {
+            String fg = foregroundPackage();
+            if (!fg.isEmpty() && excl.contains(fg)) {
+                log("trigger " + triggerId + " suppressed (excluded app: " + fg + ")");
+                return;
+            }
+        }
         if (cooldownMs > 0) {
             long now = SystemClock.elapsedRealtime();
             synchronized (lastFiredAt) {
@@ -646,7 +712,6 @@ public class KeyService extends IKeyService.Stub {
                 if (m.getName().equals("showSessionFromSession")) { show = m; break; }
             }
             if (show == null) {
-                // Interface methods may not surface on the proxy class.
                 Class<?> iface = Class.forName(
                         "com.android.internal.app.IVoiceInteractionManagerService");
                 for (Method m : iface.getMethods()) {
@@ -656,8 +721,6 @@ public class KeyService extends IKeyService.Stub {
             if (show == null) throw new NoSuchMethodException("showSessionFromSession");
             Object r = null;
             if (show.getParameterCount() == 4) {
-                // The tagged call may throw (unknown attribution tag); the
-                // untagged retry must still run in that case.
                 try {
                     r = show.invoke(vims, null, args, flags, "hyperOS_home");
                 } catch (java.lang.reflect.InvocationTargetException e) {
@@ -693,8 +756,8 @@ public class KeyService extends IKeyService.Stub {
     private boolean fireGemini() {
         Bundle args = new Bundle();
         args.putLong("invocation_time_ms", SystemClock.elapsedRealtime());
-        args.putInt("invocation_type", 6); // power-button long press
-        boolean ok = showSession(args, 3); // assist + screenshot
+        args.putInt("invocation_type", 6);
+        boolean ok = showSession(args, 3);
         log("gemini -> " + ok);
         return ok;
     }

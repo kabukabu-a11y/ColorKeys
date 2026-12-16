@@ -2,6 +2,10 @@ package com.kabukabu.colorkeys;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import java.util.Collections;
+import java.util.LinkedHashSet;
+import java.util.Set;
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 /** Shared settings + trigger/action catalogue. */
@@ -12,38 +16,55 @@ final class Config {
         return c.getSharedPreferences("colorkeys", Context.MODE_PRIVATE);
     }
 
-    // Trigger ids, in UI order. Hardware keys get single/double/long.
+    // Trigger ids, in UI order. Each entry: {id, label, category}
     static final String[][] TRIGGERS = {
-        {"nav_hold", "ナビバー長押し"},
-        {"nav_double", "ナビバー 2回押し"},
-        {"power_single", "電源 1回押し"},
-        {"power_double", "電源 2回押し"},
-        {"power_long", "電源 長押し"},
-        {"snap_single", "アクションボタン 1回押し"},
-        {"snap_double", "アクションボタン 2回押し"},
-        {"snap_long", "アクションボタン 長押し"},
-        {"camera_single", "カメラコントロール 1回押し"},
-        {"camera_double", "カメラコントロール 2回押し"},
-        {"camera_long", "カメラコントロール 長押し"},
+        {"nav_hold", "ナビバー長押し", "nav"},
+        {"nav_double", "ナビバー 2回押し", "nav"},
+        {"snap_single", "アクションボタン 1回押し", "snap"},
+        {"snap_double", "アクションボタン 2回押し", "snap"},
+        {"snap_long", "アクションボタン 長押し", "snap"},
+        {"camera_single", "カメラコントロール 1回押し", "camera"},
+        {"camera_double", "カメラコントロール 2回押し", "camera"},
+        {"camera_long", "カメラコントロール 長押し", "camera"},
+        {"power_single", "電源 1回押し", "power"},
+        {"power_double", "電源 2回押し", "power"},
+        {"power_long", "電源 長押し", "power"},
+        {"vol_up_long", "音量＋ 長押し", "volume"},
+        {"vol_up_double", "音量＋ 2回押し", "volume"},
+        {"vol_down_long", "音量− 長押し", "volume"},
+        {"vol_down_double", "音量− 2回押し", "volume"},
     };
 
     static final String[][] ACTIONS = {
         {"none", "なし"},
         {"cts", "かこって検索"},
         {"gemini", "Gemini"},
-        {"camera", "カメラを開く"},
+        {"sound_cycle", "マナーモード切替（通常/バイブ/サイレント）"},
+        {"dnd_toggle", "おやすみモード切替"},
         {"flashlight", "ライト切替"},
+        {"camera", "カメラを開く"},
         {"screenshot", "スクリーンショット"},
-        {"home", "ホーム"},
-        {"recents", "最近のアプリ"},
+        {"volume_panel", "音量パネルを表示"},
+        {"rotate_toggle", "画面回転ロック切替"},
+        {"last_app", "直前のアプリに切替"},
         {"notifications", "通知を開く"},
         {"qs", "クイック設定を開く"},
+        {"home", "ホーム"},
+        {"recents", "最近のアプリ"},
         {"media", "再生 / 一時停止"},
         {"next", "次の曲"},
         {"prev", "前の曲"},
         {"media_stop", "メディア停止"},
         {"lock", "画面ロック"},
         {"app", "指定アプリを開く"},
+        {"url", "URL / ディープリンクを開く"},
+    };
+
+    static final String[] HAPTIC_STYLES = {
+        "標準（シングル）",
+        "軽快クリック（シャープ）",
+        "ダブルパルス（2回振動）",
+        "強め（ロング）",
     };
 
     static String actionLabel(String id) {
@@ -56,7 +77,7 @@ final class Config {
             case "nav_hold": return "cts";
             case "power_double": return "cts";
             case "power_long": return "gemini";
-            case "snap_single": return "cts";
+            case "snap_single": return "sound_cycle";
             case "camera_single": return "camera";
             default: return "none";
         }
@@ -88,6 +109,33 @@ final class Config {
         return label == null ? "" : label;
     }
 
+    static String triggerUrl(Context c, String trigger) {
+        String u = prefs(c).getString("url_" + trigger, "");
+        return u == null ? "" : u;
+    }
+
+    static Set<String> excludedPackages(Context c) {
+        String raw = prefs(c).getString("excludedPkgs", "[]");
+        if (raw == null || raw.isEmpty()) return Collections.emptySet();
+        try {
+            JSONArray arr = new JSONArray(raw);
+            Set<String> set = new LinkedHashSet<>();
+            for (int i = 0; i < arr.length(); i++) {
+                String p = arr.optString(i, "");
+                if (!p.isEmpty()) set.add(p);
+            }
+            return set;
+        } catch (Exception e) {
+            return Collections.emptySet();
+        }
+    }
+
+    static void setExcludedPackages(Context c, Set<String> pkgs) {
+        JSONArray arr = new JSONArray();
+        for (String p : pkgs) if (p != null && !p.isEmpty()) arr.put(p);
+        prefs(c).edit().putString("excludedPkgs", arr.toString()).apply();
+    }
+
     static boolean isAction(String id) {
         for (String[] a : ACTIONS) if (a[0].equals(id)) return true;
         return false;
@@ -106,10 +154,27 @@ final class Config {
             case "doubleMs": return clampNum(v, 200, 600);
             case "cooldownMs": return clampNum(v, 0, 1500);
             case "vibrateMs": return clampNum(v, 10, 150);
+            case "hapticStyle": return clampNum(v, 0, HAPTIC_STYLES.length - 1);
             case "vibrate":
-            case "autoStart": return v instanceof Boolean ? v : null;
+            case "autoStart":
+            case "pocketGuard":
+            case "screenOffKeys": return v instanceof Boolean ? v : null;
             case "customAppPkg":
             case "customAppLabel": return v instanceof String ? v : null;
+            case "excludedPkgs": {
+                if (!(v instanceof String)) return null;
+                try {
+                    JSONArray in = new JSONArray((String) v);
+                    JSONArray out = new JSONArray();
+                    for (int i = 0; i < in.length(); i++) {
+                        Object e = in.opt(i);
+                        if (e instanceof String && !((String) e).isEmpty()) out.put(e);
+                    }
+                    return out.toString();
+                } catch (Exception e) {
+                    return null;
+                }
+            }
             default: break;
         }
         for (String[] t : TRIGGERS) {
@@ -117,7 +182,9 @@ final class Config {
             if (key.equals("action_" + t[0])) {
                 return (v instanceof String && isAction((String) v)) ? v : null;
             }
-            if (key.equals("appPkg_" + t[0]) || key.equals("appLabel_" + t[0])) {
+            if (key.equals("appPkg_" + t[0])
+                    || key.equals("appLabel_" + t[0])
+                    || key.equals("url_" + t[0])) {
                 return v instanceof String ? v : null;
             }
         }
@@ -147,10 +214,14 @@ final class Config {
             o.put("longMs", p.getInt("longMs", 500));
             o.put("doubleMs", p.getInt("doubleMs", 350));
             o.put("cooldownMs", p.getInt("cooldownMs", 0));
+            o.put("screenOffKeys", p.getBoolean("screenOffKeys", true));
+            try {
+                o.put("excludedPkgs", new JSONArray(p.getString("excludedPkgs", "[]")));
+            } catch (Exception e) {
+                o.put("excludedPkgs", new JSONArray());
+            }
             JSONObject acts = new JSONObject();
             for (String[] t : TRIGGERS) {
-                // Disabled triggers are sent as "none" so the shell-side
-                // double/single disambiguation stays correct too.
                 acts.put(t[0], enabled(c, t[0]) ? action(c, t[0]) : "none");
             }
             o.put("actions", acts);
