@@ -171,7 +171,7 @@ public class WatchService extends Service {
     static Shizuku.UserServiceArgs args(String pkg) {
         return new Shizuku.UserServiceArgs(
                 new ComponentName(pkg, KeyService.class.getName()))
-                .daemon(false).processNameSuffix("keys").debuggable(false).version(4);
+                .daemon(false).processNameSuffix("keys").debuggable(false).version(5);
     }
 
     static boolean shizukuReady() {
@@ -1152,26 +1152,24 @@ public class WatchService extends Service {
 
     private void mediaKey(int keyCode) {
         String target = Config.prefs(this).getString("mediaTargetPkg", "");
-        if (target != null && !target.isEmpty() && service != null
+        IKeyService s = service;
+        if (target != null && !target.isEmpty() && s != null
                 && target.matches("[A-Za-z0-9._]+")) {
+            // Targeted delivery happens shell-side (KeyService.mediaKey):
+            // `cmd media_session dispatch` takes only a key name and
+            // cannot address a package, so the shell service talks to
+            // IMediaSessionManager / the session binder directly.
             new Thread(() -> {
-                String sessions = shellSync("cmd media_session list-sessions");
-                boolean ok = false;
-                String out = "";
-                if (sessions != null && sessions.contains(target)) {
-                    out = shellSync("cmd media_session dispatch "
-                            + target + " " + keyCode);
-                    ok = out != null
-                            && !out.toLowerCase(java.util.Locale.US)
-                                    .contains("error")
-                            && !out.contains("Exception")
-                            && !out.toLowerCase(java.util.Locale.US)
-                                    .contains("unknown");
+                String result;
+                try {
+                    result = s.mediaKey(target, keyCode);
+                } catch (RemoteException e) {
+                    result = "error: " + e;
                 }
+                boolean ok = result != null && result.startsWith("ok:");
                 diagLog("media key " + keyCode + " target=" + target
-                        + (ok ? " via media_session dispatch"
-                                : " fallback dispatchMediaKeyEvent")
-                        + (out == null || out.isEmpty() ? "" : " out=" + out));
+                        + " result=" + result
+                        + (ok ? "" : " fallback dispatchMediaKeyEvent"));
                 if (!ok) handler.post(() -> dispatchMediaKey(keyCode));
             }).start();
             return;

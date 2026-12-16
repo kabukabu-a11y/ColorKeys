@@ -11,5 +11,10 @@ interface IKeyService {
     void setDisplayState(int rotation, boolean screenOn, boolean pocketNear,
             boolean charging, boolean keyguardLocked) = 8;
     void log(String msg) = 9;
+    // Send a media key to the named package's media session (shell side).
+    // Returns "ok:session" / "ok:cmd" when delivered shell-side, otherwise
+    // a reason ("no-session", "error:...") and the app falls back to
+    // AudioManager.dispatchMediaKeyEvent.
+    String mediaKey(String pkg, int keyCode) = 10;
     void destroy() = 16777114;
 }

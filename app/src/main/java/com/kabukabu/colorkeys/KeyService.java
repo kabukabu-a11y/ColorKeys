@@ -4,6 +4,7 @@ import android.os.Bundle;
 import android.os.IBinder;
 import android.os.RemoteException;
 import android.os.SystemClock;
+import android.view.KeyEvent;
 import android.view.Surface;
 import java.io.BufferedReader;
 import java.io.File;
@@ -404,6 +405,126 @@ public class KeyService extends IKeyService.Stub {
                 p.destroyForcibly();
             }
         }
+    }
+
+    // ---------- targeted media keys ----------
+
+    /**
+     * Send a media key to one package's media session.
+     *
+     * `cmd media_session dispatch` only takes a key name (play-pause,
+     * next, ...) and delivers to whichever session has priority -- there
+     * is no package argument (verified on device; the old
+     * `dispatch <pkg> <keycode>` form never worked). So go through
+     * IMediaSessionManager directly: list session tokens, pick the one
+     * whose package matches, and dispatchMediaButton on its ISession
+     * binder. All hidden APIs, hence reflection; the shell uid is
+     * expected to pass MediaSessionService's permission check (the same
+     * identity `cmd media_session list-sessions` runs as), but that is
+     * not device-verified yet, so every failure falls back:
+     *   session -> `cmd media_session dispatch <keyname>` (untargeted)
+     *   -> app-side AudioManager.dispatchMediaKeyEvent (WatchService,
+     *      when this returns a non-"ok:" reason, incl. no session).
+     */
+    @Override public String mediaKey(String pkg, int keyCode) {
+        try {
+            Object session = findSessionBinder(pkg);
+            if (session == null) {
+                log("media target " + pkg + " has no session");
+                return "no-session";
+            }
+            long now = SystemClock.uptimeMillis();
+            Method dispatch = session.getClass().getMethod(
+                    "dispatchMediaButton", KeyEvent.class);
+            dispatch.invoke(session, new KeyEvent(now, now,
+                    KeyEvent.ACTION_DOWN, keyCode, 0));
+            dispatch.invoke(session, new KeyEvent(now, now,
+                    KeyEvent.ACTION_UP, keyCode, 0));
+            log("media key " + keyCode + " -> " + pkg + " session");
+            return "ok:session";
+        } catch (Throwable t) {
+            Throwable c = t.getCause() != null ? t.getCause() : t;
+            log("media session route failed for " + pkg + ": " + c);
+        }
+        String keyName = mediaKeyName(keyCode);
+        if (keyName != null) {
+            String out = shell("cmd media_session dispatch " + keyName);
+            boolean ok = out != null
+                    && !out.toLowerCase(Locale.US).contains("error")
+                    && !out.contains("Exception")
+                    && !out.toLowerCase(Locale.US).contains("unknown");
+            log("media key " + keyCode + " target=" + pkg
+                    + " via cmd dispatch " + keyName + " ok=" + ok
+                    + (out == null || out.isEmpty() ? "" : " out=" + out));
+            if (ok) return "ok:cmd";
+        }
+        return "error: session route and cmd dispatch both failed";
+    }
+
+    private static String mediaKeyName(int keyCode) {
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE: return "play-pause";
+            case KeyEvent.KEYCODE_MEDIA_PLAY: return "play";
+            case KeyEvent.KEYCODE_MEDIA_PAUSE: return "pause";
+            case KeyEvent.KEYCODE_MEDIA_STOP: return "stop";
+            case KeyEvent.KEYCODE_MEDIA_NEXT: return "next";
+            case KeyEvent.KEYCODE_MEDIA_PREVIOUS: return "previous";
+            case KeyEvent.KEYCODE_MEDIA_FAST_FORWARD: return "fast-forward";
+            case KeyEvent.KEYCODE_MEDIA_REWIND: return "rewind";
+            default: return null;
+        }
+    }
+
+    /** ISession proxy for the named package's session, or null. */
+    private Object findSessionBinder(String pkg) throws Exception {
+        Class<?> sm = Class.forName("android.os.ServiceManager");
+        IBinder binder = (IBinder) sm.getMethod("getService", String.class)
+                .invoke(null, "media_session");
+        if (binder == null) throw new IllegalStateException("media_session binder null");
+        Class<?> stub = Class.forName(
+                "android.media.session.IMediaSessionManager$Stub");
+        Object mgr = stub.getMethod("asInterface", IBinder.class)
+                .invoke(null, binder);
+        java.util.List<?> tokens = null;
+        // getSessions(ComponentName) on older releases,
+        // getSessionsForUser(ComponentName, int) on newer ones. A null
+        // listener component means "no notification listener", which
+        // the shell identity is allowed to use.
+        try {
+            Method m = mgr.getClass().getMethod("getSessions",
+                    android.content.ComponentName.class);
+            tokens = (java.util.List<?>) m.invoke(mgr,
+                    new Object[]{null});
+        } catch (NoSuchMethodException e) {
+            Method m = mgr.getClass().getMethod("getSessionsForUser",
+                    android.content.ComponentName.class, int.class);
+            tokens = (java.util.List<?>) m.invoke(mgr, null, 0);
+        }
+        if (tokens == null) return null;
+        Class<?> sessionStub = Class.forName(
+                "android.media.session.ISession$Stub");
+        Method asInterface = sessionStub.getMethod("asInterface", IBinder.class);
+        for (Object token : tokens) {
+            IBinder sessionBinder = tokenBinder(token);
+            if (sessionBinder == null) continue;
+            Object session = asInterface.invoke(null, sessionBinder);
+            if (session == null) continue;
+            Object sessionPkg = session.getClass()
+                    .getMethod("getPackageName").invoke(session);
+            if (pkg.equals(sessionPkg)) return session;
+        }
+        return null;
+    }
+
+    private static IBinder tokenBinder(Object token) throws Exception {
+        try {
+            Object b = token.getClass().getMethod("getBinder").invoke(token);
+            if (b instanceof IBinder) return (IBinder) b;
+        } catch (NoSuchMethodException ignored) {}
+        java.lang.reflect.Field f = token.getClass().getDeclaredField("mBinder");
+        f.setAccessible(true);
+        Object b = f.get(token);
+        return b instanceof IBinder ? (IBinder) b : null;
     }
 
     @Override public void destroy() {
