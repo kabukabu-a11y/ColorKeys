@@ -260,6 +260,8 @@ final class I18n {
         EN.put("除外アプリを保存した（", "Excluded apps saved (");
         EN.put("件）", ")");
         EN.put("アプリ名・パッケージ名で検索", "Search by app or package name");
+        EN.put("アクション名で検索", "Search by action name");
+        EN.put("見つからない", "No matches");
         EN.put("（現在）", " (current)");
         EN.put("設定をコピーした（", "Settings copied (");
         EN.put("書き出しに失敗: ", "Export failed: ");

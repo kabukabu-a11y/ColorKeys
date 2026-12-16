@@ -206,8 +206,17 @@ public class KeyService extends IKeyService.Stub {
     private final java.util.concurrent.atomic.AtomicBoolean grabSyncQueued =
             new java.util.concurrent.atomic.AtomicBoolean(false);
 
-    // camera launch: resolved once, launched by a direct binder call
+    // camera launch: resolved once, launched by a direct binder call.
+    // Unlocked, the camera app's LAUNCHER component is started (the
+    // same shape as a specified-app launch, which the user measured
+    // faster than the STILL_IMAGE_CAMERA activity); over the keyguard
+    // the secure still-image intent is used instead.
     private volatile android.content.ComponentName cameraComponent = null;
+    private volatile android.content.ComponentName cameraLauncherComponent = null;
+    // package the launcher resolution was attempted for (null = not yet);
+    // keeps a failed resolution from re-running on every configure
+    private volatile String cameraLauncherTriedPkg = null;
+    private volatile String lastCameraRoute = "-";
     private volatile boolean cameraResolving = false;
     private volatile boolean directStartBroken = false;
     private volatile Object atmService = null;
@@ -350,10 +359,14 @@ public class KeyService extends IKeyService.Stub {
           .append(getSecure("double_tap_power_button_gesture"))
           .append('\n');
         sb.append("camera button grab: ").append(I18n.t(cameraGrabState)).append('\n');
-        sb.append("camera launch: ")
+        sb.append("camera launch: launcher=")
+          .append(cameraLauncherComponent != null
+                  ? cameraLauncherComponent.flattenToShortString() : "(unresolved)")
+          .append(" still=")
           .append(cameraComponent != null
                   ? cameraComponent.flattenToShortString() : "(implicit)")
           .append(directStartBroken ? " via am start" : " direct")
+          .append(" lastRoute=").append(lastCameraRoute)
           .append('\n');
         sb.append("lockscreen_show_wallet=")
           .append(getSecure("lockscreen_show_wallet")).append('\n');
@@ -2418,17 +2431,21 @@ public class KeyService extends IKeyService.Stub {
                 startWalletGuard(triggerId, action, pressAt);
             }
             long launchStart = SystemClock.elapsedRealtime();
-            launchCamera();
+            String route = launchCamera();
             long done = SystemClock.elapsedRealtime();
+            android.content.ComponentName shown =
+                    route.startsWith("launcher") && cameraLauncherComponent != null
+                            ? cameraLauncherComponent : cameraComponent;
             log("camera timing trigger=" + triggerId
+                    + " route=" + route
                     + " pressToLaunch=" + (launchStart - pressAt) + "ms"
                     + " judgement=" + (queuedAt - pressAt) + "ms"
                     + " queue=" + (dispatchStart - queuedAt) + "ms"
                     + " preLaunch=" + (launchStart - dispatchStart) + "ms"
                     + " launchCall=" + (done - launchStart) + "ms"
                     + " total=" + (done - queuedAt) + "ms"
-                    + " component=" + (cameraComponent != null
-                            ? cameraComponent.flattenToShortString() : "(implicit)"));
+                    + " component=" + (shown != null
+                            ? shown.flattenToShortString() : "(implicit)"));
             return;
         }
         // Any action fired by power double/triple races ColorOS's own
@@ -2474,17 +2491,35 @@ public class KeyService extends IKeyService.Stub {
         return false;
     }
 
-    /** Resolve the camera activity once (and load the reflection used to
-     *  start it), so a press does no lookup work. */
+    /** Resolve the camera activity and its package's launcher activity
+     *  once (and load the reflection used to start them), so a press
+     *  does no lookup work. */
     private void prepareCameraLaunchAsync() {
-        if (cameraComponent != null || cameraResolving) return;
+        if (cameraResolving) return;
+        android.content.ComponentName cn = cameraComponent;
+        if (cn != null && cn.getPackageName().equals(cameraLauncherTriedPkg)) {
+            return; // still-image + launcher resolution already attempted
+        }
         cameraResolving = true;
         Thread t = new Thread(() -> {
             try {
-                cameraComponent = resolveCamera();
-                log("camera activity: " + (cameraComponent != null
-                        ? cameraComponent.flattenToShortString()
-                        : "unresolved (implicit intent)"));
+                if (cameraComponent == null) {
+                    cameraComponent = resolveCamera();
+                    log("camera activity: " + (cameraComponent != null
+                            ? cameraComponent.flattenToShortString()
+                            : "unresolved (implicit intent)"));
+                }
+                android.content.ComponentName cam = cameraComponent;
+                if (cam != null
+                        && !cam.getPackageName().equals(cameraLauncherTriedPkg)) {
+                    cameraLauncherComponent =
+                            resolveCameraLauncher(cam.getPackageName());
+                    cameraLauncherTriedPkg = cam.getPackageName();
+                    log("camera launcher activity: "
+                            + (cameraLauncherComponent != null
+                                    ? cameraLauncherComponent.flattenToShortString()
+                                    : "unresolved (still-image fallback)"));
+                }
                 if (!directStartBroken) {
                     try { startActivityMethod(); } catch (Throwable e) {
                         directStartBroken = true;
@@ -2497,6 +2532,21 @@ public class KeyService extends IKeyService.Stub {
         }, "ck-camera-resolve");
         t.setDaemon(true);
         t.start();
+    }
+
+    /** MAIN/LAUNCHER activity of the camera package -- what a
+     *  specified-app launch of the camera app would start. */
+    private android.content.ComponentName resolveCameraLauncher(String pkg) {
+        if (pkg == null || !pkg.matches("[A-Za-z0-9._]+")) return null;
+        android.content.ComponentName cn = parseResolved(shell(
+                "cmd package resolve-activity --brief"
+                + " -a android.intent.action.MAIN"
+                + " -c android.intent.category.LAUNCHER"
+                + " -p " + pkg));
+        if (cn == null || isChooser(cn) || !pkg.equals(cn.getPackageName())) {
+            return null;
+        }
+        return cn;
     }
 
     private android.content.ComponentName resolveCamera() {
@@ -2580,42 +2630,100 @@ public class KeyService extends IKeyService.Stub {
         return r instanceof Integer ? (Integer) r : 0;
     }
 
-    private void launchCamera() {
+    /** Launch the camera; returns the route taken ("launcher",
+     *  "secure" or "still-image", with "-am" when the am start
+     *  fallback ran it) for the timing diagnostics.
+     *
+     *  Unlocked: start the camera package's MAIN/LAUNCHER component --
+     *  the same shape as a specified-app launch (MAIN + LAUNCHER +
+     *  0x10200000), which the user measured faster than starting the
+     *  STILL_IMAGE_CAMERA activity directly. Over the keyguard a
+     *  launcher start would open behind the lock screen, so the
+     *  secure still-image intent is used there. Any launcher failure
+     *  falls back to the still-image route. */
+    private String launchCamera() {
         android.content.ComponentName cn = cameraComponent;
-        // Over the lock screen the secure camera intent is required;
-        // the plain one opens behind the keyguard.
+        android.content.ComponentName launcher = cameraLauncherComponent;
         boolean secure = keyguardLocked;
         String camAction = secure
                 ? "android.media.action.STILL_IMAGE_CAMERA_SECURE"
                 : STILL_IMAGE_CAMERA;
+        String route = secure ? "secure" : "still-image";
         if (secure) log("camera launch over keyguard (secure intent)");
         if (!directStartBroken) {
             try {
-                android.content.Intent i = new android.content.Intent(camAction);
-                if (cn != null) i.setComponent(cn);
-                i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                android.content.Intent i;
+                if (!secure && launcher != null) {
+                    i = new android.content.Intent(
+                            android.content.Intent.ACTION_MAIN);
+                    i.addCategory(android.content.Intent.CATEGORY_LAUNCHER);
+                    i.setComponent(launcher);
+                    // NEW_TASK | RESET_TASK_IF_NEEDED, as in the
+                    // specified-app am start (-f 0x10200000)
+                    i.addFlags(0x10200000);
+                    route = "launcher";
+                } else {
+                    i = new android.content.Intent(camAction);
+                    if (cn != null) i.setComponent(cn);
+                    i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                }
                 int r = startActivityDirect(i);
                 // START_SUCCESS / RETURN_INTENT / TASK_TO_FRONT / DELIVERED_TO_TOP
                 if (r >= 0 && r <= 3) {
-                    if (cn == null) prepareCameraLaunchAsync();
-                    return;
+                    lastCameraRoute = route;
+                    if (cn == null || (!secure && launcher == null)) {
+                        prepareCameraLaunchAsync();
+                    }
+                    return route;
                 }
-                log("direct camera start returned " + r + "; am start fallback");
-                if (cn != null) cameraComponent = null; // re-resolve next time
+                log("direct camera start (" + route + ") returned " + r
+                        + "; am start fallback");
+                if ("launcher".equals(route)) {
+                    // Stale launcher component: drop the cached
+                    // resolution and let am try still-image below.
+                    cameraLauncherComponent = null;
+                    cameraLauncherTriedPkg = null;
+                    launcher = null;
+                } else if (cn != null) {
+                    cameraComponent = null; // re-resolve next time
+                    cameraLauncherComponent = null;
+                    cameraLauncherTriedPkg = null;
+                }
             } catch (Throwable t) {
                 directStartBroken = true;
                 Throwable c = t.getCause() != null ? t.getCause() : t;
                 log("direct camera start failed (am start from now on): " + c);
             }
         }
+        // am start fallback: launcher component first when unlocked,
+        // then the still-image intent (explicit, then implicit), then
+        // the camera key as a last resort.
+        StringBuilder cmd = new StringBuilder();
+        if (!secure && launcher != null
+                && launcher.flattenToShortString().matches("[A-Za-z0-9._$/]+")) {
+            cmd.append("am start -n '").append(launcher.flattenToShortString())
+               .append("' -a android.intent.action.MAIN")
+               .append(" -c android.intent.category.LAUNCHER -f 0x10200000");
+            route = "launcher-am";
+        }
         String explicit = cn != null
                 && cn.flattenToShortString().matches("[A-Za-z0-9._$/]+")
                 ? " -n '" + cn.flattenToShortString() + "'" : "";
-        shell("am start -a " + camAction + explicit
-                + (explicit.isEmpty() ? "" : " || am start -a " + camAction)
-                + (secure ? " || am start -a " + STILL_IMAGE_CAMERA : "")
-                + " || input keyevent 27");
-        if (cameraComponent == null) prepareCameraLaunchAsync();
+        if (cmd.length() > 0) cmd.append(" || ");
+        else route = (secure ? "secure" : "still-image") + "-am";
+        cmd.append("am start -a ").append(camAction).append(explicit);
+        if (!explicit.isEmpty()) {
+            cmd.append(" || am start -a ").append(camAction);
+        }
+        if (secure) cmd.append(" || am start -a ").append(STILL_IMAGE_CAMERA);
+        cmd.append(" || input keyevent 27");
+        shell(cmd.toString());
+        lastCameraRoute = route;
+        if (cameraComponent == null || (!secure && cameraLauncherComponent == null
+                && cameraLauncherTriedPkg == null)) {
+            prepareCameraLaunchAsync();
+        }
+        return route;
     }
 
     private static boolean isWalletPkg(String pkg) {

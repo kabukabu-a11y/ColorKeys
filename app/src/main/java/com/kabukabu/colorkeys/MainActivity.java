@@ -18,6 +18,7 @@ import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.RectF;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
@@ -1139,19 +1140,210 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void pickAction(String triggerId, Button pick) {
-        String[] labels = new String[Config.ACTIONS.length];
-        int checked = 0;
-        String cur = Config.action(this, triggerId);
-        for (int i = 0; i < Config.ACTIONS.length; i++) {
-            labels[i] = I18n.t(Config.ACTIONS[i][1]);
-            if (Config.ACTIONS[i][0].equals(cur)) checked = i;
+    // ---- shared searchable picker dialog (actions / apps) ----
+
+    private interface ActionPicked { void onPicked(String actionOrNull); }
+
+    private static final class ActionEntry {
+        final String id;      // null = inherit (override picker only)
+        final String labelJa;
+        final String label;
+        ActionEntry(String id, String labelJa) {
+            this.id = id;
+            this.labelJa = labelJa;
+            this.label = I18n.t(labelJa);
         }
-        new AlertDialog.Builder(this)
-                .setTitle(Config.triggerLabel(triggerId) + I18n.t(" のアクション"))
-                .setSingleChoiceItems(labels, checked, (d, which) -> {
-                    String action = Config.ACTIONS[which][0];
-                    d.dismiss();
+    }
+
+    private TextView pickerTitle(String title) {
+        TextView v = new TextView(this);
+        v.setText(title);
+        v.setTextSize(17f);
+        v.setTypeface(Typeface.DEFAULT_BOLD);
+        v.setTextColor(pal.text);
+        v.setPadding(dp(20), dp(18), dp(20), dp(2));
+        return v;
+    }
+
+    private LinearLayout pickerBox() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(16), dp(8), dp(16), dp(4));
+        return box;
+    }
+
+    private EditText pickerSearch(String hint) {
+        EditText search = new EditText(this);
+        search.setHint(hint);
+        search.setSingleLine(true);
+        search.setTextSize(14.5f);
+        search.setTextColor(pal.text);
+        search.setHintTextColor(pal.textSub);
+        search.setBackground(roundBg(pal.cardAlt, 14, alpha(pal.outline, 110)));
+        search.setPadding(dp(14), dp(11), dp(14), dp(11));
+        return search;
+    }
+
+    private ListView pickerList() {
+        ListView list = new ListView(this);
+        list.setDivider(new ColorDrawable(Color.TRANSPARENT));
+        list.setDividerHeight(dp(6));
+        list.setSelector(new ColorDrawable(Color.TRANSPARENT));
+        list.setCacheColorHint(Color.TRANSPARENT);
+        list.setPadding(0, dp(10), 0, dp(6));
+        list.setClipToPadding(false);
+        return list;
+    }
+
+    private TextView pickerNote(String text) {
+        TextView v = new TextView(this);
+        v.setText(text);
+        v.setTextSize(13.5f);
+        v.setTextColor(pal.textSub);
+        v.setGravity(Gravity.CENTER);
+        v.setPadding(dp(8), dp(18), dp(8), dp(18));
+        return v;
+    }
+
+    private void stylePickerDialog(AlertDialog dialog) {
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setBackgroundDrawable(
+                    roundBg(pal.card, 22, alpha(pal.outline, 110)));
+        }
+    }
+
+    /** Card row shared by the action/app pickers; the selected row
+     *  gets the primary-container fill, bold label and a check. */
+    private LinearLayout pickerRow(boolean selected) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(dp(52));
+        row.setPadding(dp(14), dp(10), dp(10), dp(10));
+        row.setBackground(roundBg(
+                selected ? pal.primaryContainer : pal.cardAlt, 14,
+                selected ? alpha(pal.primary, 90) : 0));
+        return row;
+    }
+
+    private TextView pickerCheck(boolean selected) {
+        TextView v = new TextView(this);
+        v.setText("✓");
+        v.setTextSize(17f);
+        v.setTypeface(Typeface.DEFAULT_BOLD);
+        v.setTextColor(pal.primary);
+        v.setGravity(Gravity.CENTER);
+        v.setVisibility(selected ? View.VISIBLE : View.INVISIBLE);
+        v.setLayoutParams(new LinearLayout.LayoutParams(dp(30),
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        return v;
+    }
+
+    /**
+     * Searchable action picker used by trigger assignment, macro
+     * steps and per-app/context overrides. "指定アプリを開く" comes
+     * first (after the inherit entry on overrides), then "なし",
+     * then the rest in Config.ACTIONS order.
+     */
+    private void showActionPicker(String title, String current,
+                                  boolean includeInherit,
+                                  boolean excludeMacro, ActionPicked cb) {
+        List<ActionEntry> all = new ArrayList<>();
+        if (includeInherit) all.add(new ActionEntry(null, "既定に従う（上書き解除）"));
+        for (String want : new String[]{"app", "none"}) {
+            for (String[] a : Config.ACTIONS) {
+                if (want.equals(a[0])) all.add(new ActionEntry(a[0], a[1]));
+            }
+        }
+        for (String[] a : Config.ACTIONS) {
+            if ("app".equals(a[0]) || "none".equals(a[0])) continue;
+            if (excludeMacro && "macro".equals(a[0])) continue;
+            all.add(new ActionEntry(a[0], a[1]));
+        }
+
+        LinearLayout box = pickerBox();
+        EditText search = pickerSearch(I18n.t("アクション名で検索"));
+        box.addView(search);
+        ListView list = pickerList();
+        List<ActionEntry> filtered = new ArrayList<>(all);
+        TextView empty = pickerNote(I18n.t("見つからない"));
+        empty.setVisibility(View.GONE);
+        BaseAdapter adapter = new BaseAdapter() {
+            @Override public int getCount() { return filtered.size(); }
+            @Override public Object getItem(int i) { return filtered.get(i); }
+            @Override public long getItemId(int i) { return i; }
+            @Override public View getView(int i, View convert, ViewGroup parent) {
+                ActionEntry e = filtered.get(i);
+                boolean selected = current == null
+                        ? e.id == null : current.equals(e.id);
+                LinearLayout row = pickerRow(selected);
+                TextView labelView = new TextView(MainActivity.this);
+                labelView.setText(e.label);
+                labelView.setTextSize(14.5f);
+                labelView.setTextColor(selected
+                        ? pal.onPrimaryContainer : pal.text);
+                labelView.setTypeface(selected
+                        ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+                row.addView(labelView, new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                row.addView(pickerCheck(selected));
+                return row;
+            }
+        };
+        list.setAdapter(adapter);
+        box.addView(list, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(420)));
+        box.addView(empty);
+
+        search.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence c, int a, int b, int d) {}
+            @Override public void onTextChanged(CharSequence c, int a, int b, int d) {
+                String q = c.toString().trim().toLowerCase(java.util.Locale.ROOT);
+                filtered.clear();
+                for (ActionEntry e : all) {
+                    if (q.isEmpty()
+                            || e.label.toLowerCase(java.util.Locale.ROOT).contains(q)
+                            || e.labelJa.toLowerCase(java.util.Locale.ROOT).contains(q)
+                            || (e.id != null && e.id.contains(q))) {
+                        filtered.add(e);
+                    }
+                }
+                empty.setVisibility(filtered.isEmpty() ? View.VISIBLE : View.GONE);
+                list.setVisibility(filtered.isEmpty() ? View.GONE : View.VISIBLE);
+                adapter.notifyDataSetChanged();
+            }
+            @Override public void afterTextChanged(Editable e) {}
+        });
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setCustomTitle(pickerTitle(title))
+                .setView(box)
+                .setNegativeButton(I18n.t("キャンセル"), null)
+                .create();
+        list.setOnItemClickListener((parent, view, pos, id) -> {
+            ActionEntry e = filtered.get(pos);
+            dialog.dismiss();
+            cb.onPicked(e.id);
+        });
+        dialog.show();
+        stylePickerDialog(dialog);
+        // Start scrolled to the current selection
+        for (int i = 0; i < all.size(); i++) {
+            ActionEntry e = all.get(i);
+            if (current == null ? e.id == null : current.equals(e.id)) {
+                final int pos = i;
+                list.post(() -> list.setSelection(pos));
+                break;
+            }
+        }
+    }
+
+    private void pickAction(String triggerId, Button pick) {
+        String cur = Config.action(this, triggerId);
+        showActionPicker(Config.triggerLabel(triggerId) + I18n.t(" のアクション"),
+                cur, false, false, picked -> {
+                    String action = picked;
+                    if (action == null) return;
                     if ("app".equals(action) || "app_split".equals(action)
                             || "app_freeform".equals(action)) {
                         pickAppForTrigger(triggerId, pick, action);
@@ -1174,8 +1366,7 @@ public class MainActivity extends Activity {
                     pick.setText(actionButtonText(triggerId));
                     rebuildActiveShortcuts();
                     WatchService.push(this);
-                })
-                .show();
+                });
     }
 
     private void pickAppForTrigger(String triggerId, Button pick, String action) {
@@ -1332,24 +1523,14 @@ public class MainActivity extends Activity {
             step.setAllCaps(false);
             step.setTextSize(13.5f);
             step.setText((idx + 1) + ". " + Config.actionLabel(stepAction[idx]));
-            step.setOnClickListener(v -> {
-                java.util.List<String> ids = new ArrayList<>();
-                java.util.List<String> labels = new ArrayList<>();
-                for (String[] a : Config.ACTIONS) {
-                    if ("macro".equals(a[0])) continue;
-                    ids.add(a[0]);
-                    labels.add(I18n.t(a[1]));
-                }
-                new AlertDialog.Builder(this)
-                        .setTitle(I18n.t("マクロのステップ") + (idx + 1))
-                        .setItems(labels.toArray(new String[0]), (d, which) -> {
-                            stepAction[idx] = ids.get(which);
-                            step.setText((idx + 1) + ". "
-                                    + Config.actionLabel(stepAction[idx]));
-                        })
-                        .setNegativeButton(I18n.t("キャンセル"), null)
-                        .show();
-            });
+            step.setOnClickListener(v -> showActionPicker(
+                    I18n.t("マクロのステップ") + (idx + 1),
+                    stepAction[idx], false, true, picked -> {
+                        if (picked == null) return;
+                        stepAction[idx] = picked;
+                        step.setText((idx + 1) + ". "
+                                + Config.actionLabel(stepAction[idx]));
+                    }));
             row.addView(step, new LinearLayout.LayoutParams(
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
             Button delay = new Button(this);
@@ -1684,21 +1865,7 @@ public class MainActivity extends Activity {
 
     /** Action picker for overrides; first entry = inherit (null). */
     private void pickOverrideAction(String title, String current, OverridePicked cb) {
-        String[] labels = new String[Config.ACTIONS.length + 1];
-        labels[0] = I18n.t("既定に従う（上書き解除）");
-        int checked = 0;
-        for (int i = 0; i < Config.ACTIONS.length; i++) {
-            labels[i + 1] = I18n.t(Config.ACTIONS[i][1]);
-            if (Config.ACTIONS[i][0].equals(current)) checked = i + 1;
-        }
-        new AlertDialog.Builder(this)
-                .setTitle(title)
-                .setSingleChoiceItems(labels, checked, (d, which) -> {
-                    d.dismiss();
-                    cb.onPicked(which == 0 ? null : Config.ACTIONS[which - 1][0]);
-                })
-                .setNegativeButton(I18n.t("キャンセル"), null)
-                .show();
+        showActionPicker(title, current, true, false, cb::onPicked);
     }
 
     private String appLabelForPkg(String pkg) {
@@ -1801,64 +1968,50 @@ public class MainActivity extends Activity {
     }
 
     private void pickExcludedAppsDialog() {
-        toast(I18n.t("アプリ一覧を読み込み中…"));
-        new Thread(() -> {
-            List<AppEntry> all = loadApps();
-            handler.post(() -> {
-                if (isFinishing() || isDestroyed()) return;
-                showExcludedAppsDialog(all);
-            });
-        }).start();
-    }
-
-    private void showExcludedAppsDialog(List<AppEntry> all) {
+        // Show the dialog immediately with an in-dialog loading note
+        // (a toast used to cover the bottom of the list); the list
+        // fills in when loading finishes and the note disappears.
         Set<String> selected = new LinkedHashSet<>(Config.excludedPackages(this));
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(16), dp(8), dp(16), 0);
-        EditText search = new EditText(this);
-        search.setHint(I18n.t("除外するアプリ名で検索"));
-        search.setSingleLine(true);
+        LinearLayout box = pickerBox();
+        EditText search = pickerSearch(I18n.t("除外するアプリ名で検索"));
         box.addView(search);
+        TextView loading = pickerNote(I18n.t("アプリ一覧を読み込み中…"));
+        box.addView(loading);
+        TextView empty = pickerNote(I18n.t("見つからない"));
+        empty.setVisibility(View.GONE);
+        box.addView(empty);
 
-        ListView list = new ListView(this);
-        List<AppEntry> filtered = new ArrayList<>(all);
+        ListView list = pickerList();
+        list.setVisibility(View.GONE);
+        List<AppEntry> all = new ArrayList<>();
+        List<AppEntry> filtered = new ArrayList<>();
         BaseAdapter adapter = new BaseAdapter() {
             @Override public int getCount() { return filtered.size(); }
             @Override public Object getItem(int i) { return filtered.get(i); }
             @Override public long getItemId(int i) { return i; }
             @Override public View getView(int i, View convert, ViewGroup parent) {
-                LinearLayout row;
-                ImageView iconView;
-                TextView labelView;
-                CheckBox cb;
-                if (convert instanceof LinearLayout) {
-                    row = (LinearLayout) convert;
-                    iconView = (ImageView) row.getChildAt(0);
-                    labelView = (TextView) row.getChildAt(1);
-                    cb = (CheckBox) row.getChildAt(2);
-                } else {
-                    row = new LinearLayout(MainActivity.this);
-                    row.setOrientation(LinearLayout.HORIZONTAL);
-                    row.setGravity(Gravity.CENTER_VERTICAL);
-                    row.setPadding(dp(4), dp(8), dp(4), dp(8));
-                    iconView = new ImageView(MainActivity.this);
-                    row.addView(iconView, new LinearLayout.LayoutParams(dp(36), dp(36)));
-                    labelView = new TextView(MainActivity.this);
-                    labelView.setTextSize(14.5f);
-                    labelView.setTextColor(pal.text);
-                    labelView.setPadding(dp(12), 0, dp(8), 0);
-                    row.addView(labelView, new LinearLayout.LayoutParams(
-                            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-                    cb = new CheckBox(MainActivity.this);
-                    cb.setClickable(false);
-                    cb.setFocusable(false);
-                    row.addView(cb);
-                }
                 AppEntry e = filtered.get(i);
+                boolean checked = selected.contains(e.pkg);
+                LinearLayout row = pickerRow(checked);
+                ImageView iconView = new ImageView(MainActivity.this);
                 iconView.setImageDrawable(e.icon);
+                row.addView(iconView, new LinearLayout.LayoutParams(dp(38), dp(38)));
+                TextView labelView = new TextView(MainActivity.this);
                 labelView.setText(e.label);
-                cb.setChecked(selected.contains(e.pkg));
+                labelView.setTextSize(14.5f);
+                labelView.setTextColor(checked
+                        ? pal.onPrimaryContainer : pal.text);
+                labelView.setTypeface(checked
+                        ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+                labelView.setPadding(dp(12), 0, dp(8), 0);
+                labelView.setMaxLines(1);
+                row.addView(labelView, new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                CheckBox cb = new CheckBox(MainActivity.this);
+                cb.setClickable(false);
+                cb.setFocusable(false);
+                cb.setChecked(checked);
+                row.addView(cb);
                 return row;
             }
         };
@@ -1866,23 +2019,31 @@ public class MainActivity extends Activity {
         box.addView(list, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(400)));
 
+        Runnable refilter = () -> {
+            String q = search.getText().toString().trim()
+                    .toLowerCase(java.util.Locale.ROOT);
+            filtered.clear();
+            for (AppEntry e : all) {
+                if (q.isEmpty()
+                        || e.label.toLowerCase(java.util.Locale.ROOT).contains(q)
+                        || e.pkg.toLowerCase(java.util.Locale.ROOT).contains(q)) {
+                    filtered.add(e);
+                }
+            }
+            boolean loaded = loading.getVisibility() != View.VISIBLE;
+            empty.setVisibility(loaded && filtered.isEmpty()
+                    ? View.VISIBLE : View.GONE);
+            list.setVisibility(loaded && !filtered.isEmpty()
+                    ? View.VISIBLE : View.GONE);
+            adapter.notifyDataSetChanged();
+        };
         search.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence c, int a, int b, int d) {}
             @Override public void onTextChanged(CharSequence c, int a, int b, int d) {
-                String q = c.toString().trim().toLowerCase(java.util.Locale.ROOT);
-                filtered.clear();
-                for (AppEntry e : all) {
-                    if (q.isEmpty()
-                            || e.label.toLowerCase(java.util.Locale.ROOT).contains(q)
-                            || e.pkg.toLowerCase(java.util.Locale.ROOT).contains(q)) {
-                        filtered.add(e);
-                    }
-                }
-                adapter.notifyDataSetChanged();
+                refilter.run();
             }
             @Override public void afterTextChanged(Editable e) {}
         });
-
         list.setOnItemClickListener((parent, view, pos, id) -> {
             AppEntry e = filtered.get(pos);
             if (selected.contains(e.pkg)) selected.remove(e.pkg);
@@ -1890,8 +2051,8 @@ public class MainActivity extends Activity {
             adapter.notifyDataSetChanged();
         });
 
-        new AlertDialog.Builder(this)
-                .setTitle(I18n.t("除外アプリの選択"))
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setCustomTitle(pickerTitle(I18n.t("除外アプリの選択")))
                 .setView(box)
                 .setPositiveButton(I18n.t("保存"), (d, w) -> {
                     Config.setExcludedPackages(this, selected);
@@ -1900,7 +2061,20 @@ public class MainActivity extends Activity {
                     toast(I18n.t("除外アプリを保存した（") + selected.size() + I18n.t("件）"));
                 })
                 .setNegativeButton(I18n.t("キャンセル"), null)
-                .show();
+                .create();
+        dialog.show();
+        stylePickerDialog(dialog);
+
+        new Thread(() -> {
+            List<AppEntry> loadedApps = loadApps();
+            handler.post(() -> {
+                if (isFinishing() || isDestroyed() || !dialog.isShowing()) return;
+                all.clear();
+                all.addAll(loadedApps);
+                loading.setVisibility(View.GONE);
+                refilter.run();
+            });
+        }).start();
     }
 
     // ---- searchable app picker ----
@@ -1950,95 +2124,89 @@ public class MainActivity extends Activity {
     }
 
     private void pickAppDialog(String title, String currentPkg, AppPicked cb) {
-        toast(I18n.t("アプリ一覧を読み込み中…"));
-        new Thread(() -> {
-            List<AppEntry> all = loadApps();
-            handler.post(() -> {
-                if (isFinishing() || isDestroyed()) return;
-                showAppDialog(title, currentPkg, all, cb);
-            });
-        }).start();
-    }
-
-    private void showAppDialog(String title, String currentPkg,
-                               List<AppEntry> all, AppPicked cb) {
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(16), dp(8), dp(16), 0);
-        EditText search = new EditText(this);
-        search.setHint(I18n.t("アプリ名・パッケージ名で検索"));
-        search.setSingleLine(true);
+        // Show the dialog immediately with an in-dialog loading note
+        // (a toast used to cover the bottom of the list); the list
+        // fills in when loading finishes and the note disappears.
+        LinearLayout box = pickerBox();
+        EditText search = pickerSearch(I18n.t("アプリ名・パッケージ名で検索"));
         box.addView(search);
-        ListView list = new ListView(this);
-        List<AppEntry> filtered = new ArrayList<>(all);
+        TextView loading = pickerNote(I18n.t("アプリ一覧を読み込み中…"));
+        box.addView(loading);
+        TextView empty = pickerNote(I18n.t("見つからない"));
+        empty.setVisibility(View.GONE);
+        box.addView(empty);
+
+        ListView list = pickerList();
+        list.setVisibility(View.GONE);
+        List<AppEntry> all = new ArrayList<>();
+        List<AppEntry> filtered = new ArrayList<>();
         BaseAdapter adapter = new BaseAdapter() {
             @Override public int getCount() { return filtered.size(); }
             @Override public Object getItem(int i) { return filtered.get(i); }
             @Override public long getItemId(int i) { return i; }
             @Override public View getView(int i, View convert, ViewGroup parent) {
-                LinearLayout row;
-                ImageView iconView;
-                TextView labelView, pkgView;
-                if (convert instanceof LinearLayout) {
-                    row = (LinearLayout) convert;
-                    iconView = (ImageView) row.getChildAt(0);
-                    LinearLayout texts = (LinearLayout) row.getChildAt(1);
-                    labelView = (TextView) texts.getChildAt(0);
-                    pkgView = (TextView) texts.getChildAt(1);
-                } else {
-                    row = new LinearLayout(MainActivity.this);
-                    row.setOrientation(LinearLayout.HORIZONTAL);
-                    row.setGravity(Gravity.CENTER_VERTICAL);
-                    row.setPadding(dp(4), dp(8), dp(4), dp(8));
-                    iconView = new ImageView(MainActivity.this);
-                    row.addView(iconView, new LinearLayout.LayoutParams(dp(40), dp(40)));
-                    LinearLayout texts = new LinearLayout(MainActivity.this);
-                    texts.setOrientation(LinearLayout.VERTICAL);
-                    texts.setPadding(dp(12), 0, 0, 0);
-                    labelView = new TextView(MainActivity.this);
-                    labelView.setTextSize(15f);
-                    labelView.setTextColor(pal.text);
-                    labelView.setMaxLines(1);
-                    texts.addView(labelView);
-                    pkgView = new TextView(MainActivity.this);
-                    pkgView.setTextSize(11f);
-                    pkgView.setTextColor(pal.textSub);
-                    pkgView.setMaxLines(1);
-                    texts.addView(pkgView);
-                    row.addView(texts, new LinearLayout.LayoutParams(
-                            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-                }
                 AppEntry e = filtered.get(i);
-                iconView.setImageDrawable(e.icon);
                 boolean current = e.pkg.equals(currentPkg);
-                labelView.setText(current ? e.label + I18n.t("（現在）") : e.label);
+                LinearLayout row = pickerRow(current);
+                ImageView iconView = new ImageView(MainActivity.this);
+                iconView.setImageDrawable(e.icon);
+                row.addView(iconView, new LinearLayout.LayoutParams(dp(40), dp(40)));
+                LinearLayout texts = new LinearLayout(MainActivity.this);
+                texts.setOrientation(LinearLayout.VERTICAL);
+                texts.setPadding(dp(12), 0, dp(4), 0);
+                TextView labelView = new TextView(MainActivity.this);
+                labelView.setText(e.label);
+                labelView.setTextSize(15f);
+                labelView.setTextColor(current
+                        ? pal.onPrimaryContainer : pal.text);
                 labelView.setTypeface(current
                         ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+                labelView.setMaxLines(1);
+                texts.addView(labelView);
+                TextView pkgView = new TextView(MainActivity.this);
                 pkgView.setText(e.pkg);
+                pkgView.setTextSize(11f);
+                pkgView.setTextColor(pal.textSub);
+                pkgView.setMaxLines(1);
+                texts.addView(pkgView);
+                row.addView(texts, new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                row.addView(pickerCheck(current));
                 return row;
             }
         };
         list.setAdapter(adapter);
         box.addView(list, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(420)));
+
+        Runnable refilter = () -> {
+            String q = search.getText().toString().trim()
+                    .toLowerCase(java.util.Locale.ROOT);
+            filtered.clear();
+            for (AppEntry e : all) {
+                if (q.isEmpty()
+                        || e.label.toLowerCase(java.util.Locale.ROOT).contains(q)
+                        || e.pkg.toLowerCase(java.util.Locale.ROOT).contains(q)) {
+                    filtered.add(e);
+                }
+            }
+            boolean loaded = loading.getVisibility() != View.VISIBLE;
+            empty.setVisibility(loaded && filtered.isEmpty()
+                    ? View.VISIBLE : View.GONE);
+            list.setVisibility(loaded && !filtered.isEmpty()
+                    ? View.VISIBLE : View.GONE);
+            adapter.notifyDataSetChanged();
+        };
         search.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence c, int a, int b, int d) {}
             @Override public void onTextChanged(CharSequence c, int a, int b, int d) {
-                String q = c.toString().trim().toLowerCase(java.util.Locale.ROOT);
-                filtered.clear();
-                for (AppEntry e : all) {
-                    if (q.isEmpty()
-                            || e.label.toLowerCase(java.util.Locale.ROOT).contains(q)
-                            || e.pkg.toLowerCase(java.util.Locale.ROOT).contains(q)) {
-                        filtered.add(e);
-                    }
-                }
-                adapter.notifyDataSetChanged();
+                refilter.run();
             }
             @Override public void afterTextChanged(Editable e) {}
         });
+
         AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle(title)
+                .setCustomTitle(pickerTitle(title))
                 .setView(box)
                 .setNegativeButton(I18n.t("キャンセル"), null)
                 .create();
@@ -2048,6 +2216,26 @@ public class MainActivity extends Activity {
             cb.onPicked(e.pkg, e.label);
         });
         dialog.show();
+        stylePickerDialog(dialog);
+
+        new Thread(() -> {
+            List<AppEntry> loadedApps = loadApps();
+            handler.post(() -> {
+                if (isFinishing() || isDestroyed() || !dialog.isShowing()) return;
+                all.clear();
+                all.addAll(loadedApps);
+                loading.setVisibility(View.GONE);
+                refilter.run();
+                // Start scrolled to the current selection
+                for (int i = 0; i < filtered.size(); i++) {
+                    if (filtered.get(i).pkg.equals(currentPkg)) {
+                        final int pos = i;
+                        list.post(() -> list.setSelection(pos));
+                        break;
+                    }
+                }
+            });
+        }).start();
     }
 
     // ---- settings export / import / reset ----

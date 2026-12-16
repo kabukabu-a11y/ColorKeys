@@ -99,6 +99,11 @@ public class WatchService extends Service {
     private ConnectivityManager.NetworkCallback wifiCallback;
     private final java.util.Map<String, Integer> torchLevel =
             new java.util.HashMap<>();
+    // Cached MAIN/LAUNCHER component of the camera app (unlocked
+    // camera launches go through it, like a specified-app launch;
+    // resolved lazily, null + tried flag = still-image fallback)
+    private volatile ComponentName cameraLauncherComponent;
+    private volatile boolean cameraLauncherTried = false;
 
     private static final long SHIZUKU_WAIT_MS = 60000;
     private static final long REBIND_DELAY_MS = 2000;
@@ -1381,21 +1386,107 @@ public class WatchService extends Service {
         }
     }
 
+    /** MAIN/LAUNCHER component of the default camera app, cached.
+     *  The camera package comes from resolving STILL_IMAGE_CAMERA;
+     *  with several cameras and no default (chooser) the stock
+     *  OPLUS camera is used, mirroring the shell-side resolution. */
+    private ComponentName cameraLauncherComponent() {
+        ComponentName cached = cameraLauncherComponent;
+        if (cached != null || cameraLauncherTried) return cached;
+        cameraLauncherTried = true;
+        try {
+            PackageManager pm = getPackageManager();
+            Intent still = new Intent(
+                    MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA)
+                    .addCategory(Intent.CATEGORY_DEFAULT);
+            android.content.pm.ResolveInfo ri =
+                    pm.resolveActivity(still, 0);
+            String pkg = null;
+            if (ri != null && ri.activityInfo != null
+                    && !"android".equals(ri.activityInfo.packageName)
+                    && !ri.activityInfo.name.contains("Resolver")
+                    && !ri.activityInfo.name.contains("Chooser")) {
+                pkg = ri.activityInfo.packageName;
+            }
+            if (pkg == null) {
+                for (String cand : new String[]{
+                        "com.oplus.camera", "com.oppo.camera"}) {
+                    if (pm.getLaunchIntentForPackage(cand) != null) {
+                        pkg = cand;
+                        break;
+                    }
+                }
+            }
+            if (pkg != null) {
+                Intent launch = pm.getLaunchIntentForPackage(pkg);
+                if (launch != null) cached = launch.getComponent();
+            }
+        } catch (Exception ignored) {}
+        cameraLauncherComponent = cached;
+        diagLog("camera launcher activity: " + (cached != null
+                ? cached.flattenToShortString()
+                : "unresolved (still-image fallback)"));
+        return cached;
+    }
+
     private void launchCamera() {
         boolean secure = keyguardLocked();
         String camAction = secure
                 ? MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA_SECURE
                 : MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA;
+        // Unlocked: launch the camera app's launcher component, the
+        // same shape as a specified-app launch (measured faster than
+        // the still-image activity). Locked: secure intent only --
+        // a launcher start would open behind the keyguard.
+        ComponentName launcher = secure ? null : cameraLauncherComponent();
+        String route = secure ? "secure"
+                : launcher != null ? "launcher" : "still-image";
+        diagLog("camera launch route=" + route
+                + (launcher != null
+                        ? " component=" + launcher.flattenToShortString() : ""));
         if (service != null) {
-            shell("am start -a " + camAction
-                    + (secure ? " || am start -a "
-                            + MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA : "")
-                    + " || input keyevent 27");
+            StringBuilder cmd = new StringBuilder();
+            if (launcher != null
+                    && launcher.flattenToString().matches("[A-Za-z0-9._$/]+")) {
+                cmd.append("am start -n '").append(launcher.flattenToString())
+                   .append("' -a android.intent.action.MAIN")
+                   .append(" -c android.intent.category.LAUNCHER -f 0x10200000")
+                   .append(" || ");
+            }
+            cmd.append("am start -a ").append(camAction);
+            if (secure) {
+                cmd.append(" || am start -a ")
+                   .append(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA);
+            }
+            cmd.append(" || input keyevent 27");
+            shell(cmd.toString());
         } else {
-            Intent i = new Intent(camAction);
-            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            Intent i;
+            if (launcher != null) {
+                i = new Intent(Intent.ACTION_MAIN)
+                        .addCategory(Intent.CATEGORY_LAUNCHER)
+                        .setComponent(launcher)
+                        .addFlags(0x10200000);
+            } else {
+                i = new Intent(camAction);
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            }
             try { startActivity(i); } catch (Exception e) {
-                Toast.makeText(this, I18n.t("カメラを開けなかった"), Toast.LENGTH_LONG).show();
+                if (launcher == null) {
+                    Toast.makeText(this, I18n.t("カメラを開けなかった"),
+                            Toast.LENGTH_LONG).show();
+                } else {
+                    // Launcher component went stale: forget it and
+                    // fall back to the still-image intent once.
+                    cameraLauncherComponent = null;
+                    cameraLauncherTried = false;
+                    Intent fb = new Intent(camAction);
+                    fb.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    try { startActivity(fb); } catch (Exception e2) {
+                        Toast.makeText(this, I18n.t("カメラを開けなかった"),
+                                Toast.LENGTH_LONG).show();
+                    }
+                }
             }
         }
     }
@@ -1415,9 +1506,9 @@ public class WatchService extends Service {
                     if (pkg.matches("[A-Za-z0-9._]+")) {
                         s.shell("am force-stop " + pkg);
                     }
-                    s.shell("am start -a " + (keyguardLocked()
-                            ? MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA_SECURE
-                            : MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA));
+                    // Same route as a normal camera launch (launcher
+                    // component unlocked, secure intent locked)
+                    launchCamera();
                 }
             } catch (RemoteException ignored) {}
         }).start();
