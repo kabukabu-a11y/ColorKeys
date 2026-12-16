@@ -229,6 +229,18 @@ public class MainActivity extends Activity {
         }
 
         @Override
+        protected void onDetachedFromWindow() {
+            if (anim != null) {
+                anim.cancel();
+                anim = null;
+                // Snap to the settled state so a re-attach does not
+                // show the switch frozen mid-animation.
+                progress = checked ? 1f : 0f;
+            }
+            super.onDetachedFromWindow();
+        }
+
+        @Override
         protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
             setMeasuredDimension(dp(48), dp(28));
         }
@@ -387,13 +399,22 @@ public class MainActivity extends Activity {
         sb.setMax(max - min);
         sb.setProgress(cur - min);
         sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            private boolean tracking;
             @Override public void onProgressChanged(SeekBar s, int p, boolean fromUser) {
                 int v = min + p;
                 tv.setText(text + "：" + v + unit);
-                prefs.edit().putInt(key, v).apply();
+                // Keyboard / accessibility changes never enter tracking;
+                // save and push those immediately or they are lost.
+                if (fromUser && !tracking) {
+                    prefs.edit().putInt(key, v).apply();
+                    WatchService.push(MainActivity.this);
+                }
             }
-            @Override public void onStartTrackingTouch(SeekBar s) {}
+            @Override public void onStartTrackingTouch(SeekBar s) { tracking = true; }
             @Override public void onStopTrackingTouch(SeekBar s) {
+                tracking = false;
+                int v = min + s.getProgress();
+                prefs.edit().putInt(key, v).apply();
                 WatchService.push(MainActivity.this);
             }
         });
@@ -497,6 +518,7 @@ public class MainActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        handler.removeCallbacksAndMessages(null);
         try {
             Shizuku.removeBinderReceivedListener(binderReceived);
             Shizuku.removeBinderDeadListener(binderDead);
@@ -718,11 +740,13 @@ public class MainActivity extends Activity {
         if (navIndicator == null || nav.getWidth() <= 0 || navLabels.isEmpty()) return;
         float tabW = (float) nav.getWidth() / navLabels.size();
         int w = Math.max(0, (int) (tabW - dp(8)));
-        FrameLayout.LayoutParams lp =
-                (FrameLayout.LayoutParams) navIndicator.getLayoutParams();
-        if (lp.width != w) {
-            lp.width = w;
-            navIndicator.setLayoutParams(lp);
+        ViewGroup.LayoutParams rawLp = navIndicator.getLayoutParams();
+        if (rawLp instanceof FrameLayout.LayoutParams) {
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) rawLp;
+            if (lp.width != w) {
+                lp.width = w;
+                navIndicator.setLayoutParams(lp);
+            }
         }
         navIndicator.setTranslationX(tabW * navPos + dp(4));
         float vNorm = Math.abs(navVel * tabW) / 8000f;
@@ -819,7 +843,6 @@ public class MainActivity extends Activity {
         activeShortcutsBox = new LinearLayout(this);
         activeShortcutsBox.setOrientation(LinearLayout.VERTICAL);
         activeCard.addView(activeShortcutsBox);
-        rebuildActiveShortcuts();
         page.addView(activeCard);
 
         LinearLayout setup = card();
@@ -1243,10 +1266,14 @@ public class MainActivity extends Activity {
         new Thread(() -> {
             try {
                 String st = s.status();
-                handler.post(() -> { if (diagView != null) diagView.setText(st); });
+                handler.post(() -> {
+                    if (isFinishing() || isDestroyed() || diagView == null) return;
+                    diagView.setText(st);
+                });
             } catch (Exception e) {
                 handler.post(() -> {
-                    if (diagView != null) diagView.setText("取得失敗: " + e.getMessage());
+                    if (isFinishing() || isDestroyed() || diagView == null) return;
+                    diagView.setText("取得失敗: " + e.getMessage());
                 });
             }
         }).start();
@@ -1661,29 +1688,35 @@ public class MainActivity extends Activity {
         }
     }
 
-    private List<AppEntry> appCache;
+    private volatile List<AppEntry> appCache;
+    private final Object appCacheLock = new Object();
 
     private List<AppEntry> loadApps() {
-        if (appCache != null) return appCache;
-        PackageManager pm = getPackageManager();
-        Intent main = new Intent(Intent.ACTION_MAIN)
-                .addCategory(Intent.CATEGORY_LAUNCHER);
-        List<ResolveInfo> infos = pm.queryIntentActivities(main, 0);
-        List<AppEntry> apps = new ArrayList<>();
-        Set<String> seen = new HashSet<>();
-        for (ResolveInfo ri : infos) {
-            ApplicationInfo ai = ri.activityInfo.applicationInfo;
-            if (!seen.add(ai.packageName)) continue;
-            if (ai.packageName.equals(getPackageName())) continue;
-            Drawable icon = null;
-            try { icon = ai.loadIcon(pm); } catch (Throwable ignored) {}
-            apps.add(new AppEntry(ai.packageName,
-                    String.valueOf(ai.loadLabel(pm)), icon));
+        List<AppEntry> cached = appCache;
+        if (cached != null) return cached;
+        synchronized (appCacheLock) {
+            if (appCache != null) return appCache;
+            PackageManager pm = getPackageManager();
+            Intent main = new Intent(Intent.ACTION_MAIN)
+                    .addCategory(Intent.CATEGORY_LAUNCHER);
+            List<ResolveInfo> infos = pm.queryIntentActivities(main, 0);
+            List<AppEntry> apps = new ArrayList<>();
+            Set<String> seen = new HashSet<>();
+            for (ResolveInfo ri : infos) {
+                if (ri.activityInfo == null || ri.activityInfo.applicationInfo == null) continue;
+                ApplicationInfo ai = ri.activityInfo.applicationInfo;
+                if (!seen.add(ai.packageName)) continue;
+                if (ai.packageName.equals(getPackageName())) continue;
+                Drawable icon = null;
+                try { icon = ai.loadIcon(pm); } catch (Throwable ignored) {}
+                apps.add(new AppEntry(ai.packageName,
+                        String.valueOf(ai.loadLabel(pm)), icon));
+            }
+            Collections.sort(apps, Comparator.comparing(
+                    (AppEntry a) -> a.label.toLowerCase(java.util.Locale.ROOT)));
+            appCache = Collections.unmodifiableList(apps);
+            return appCache;
         }
-        Collections.sort(apps, Comparator.comparing(
-                (AppEntry a) -> a.label.toLowerCase(java.util.Locale.ROOT)));
-        appCache = apps;
-        return apps;
     }
 
     private void pickAppDialog(String title, String currentPkg, AppPicked cb) {
@@ -1821,9 +1854,9 @@ public class MainActivity extends Activity {
     private void importSettings() {
         ClipboardManager cm = getSystemService(ClipboardManager.class);
         CharSequence text = null;
-        if (cm != null && cm.hasPrimaryClip()
-                && cm.getPrimaryClip().getItemCount() > 0) {
-            text = cm.getPrimaryClip().getItemAt(0).coerceToText(this);
+        ClipData clip = (cm != null && cm.hasPrimaryClip()) ? cm.getPrimaryClip() : null;
+        if (clip != null && clip.getItemCount() > 0 && clip.getItemAt(0) != null) {
+            text = clip.getItemAt(0).coerceToText(this);
         }
         if (text == null || text.toString().trim().isEmpty()) {
             toast("クリップボードに設定JSONが無いよ");
@@ -1880,7 +1913,7 @@ public class MainActivity extends Activity {
             else if (v instanceof String) ed.putString(key, (String) v);
         }
         ed.apply();
-        appCache = null;
+        synchronized (appCacheLock) { appCache = null; }
         WatchService.push(this);
         toast("設定を読み込んだ");
         recreate();
@@ -2018,10 +2051,14 @@ public class MainActivity extends Activity {
             heroDot.setTextColor(running ? pal.ok : pal.textSub);
         }
         if (heroStatusChip != null) {
-            heroStatusChip.setText(paused ? "● PAUSED" : running ? "● LIVE" : "● OFF");
-            heroStatusChip.setTextColor(running ? pal.ok : pal.textSub);
-            heroStatusChip.setBackground(roundBg(
-                    running ? alpha(pal.ok, 34) : pal.cardAlt, 24));
+            String chipText = paused ? "● PAUSED" : running ? "● LIVE" : "● OFF";
+            if (!chipText.contentEquals(heroStatusChip.getText())
+                    || heroStatusChip.getBackground() == null) {
+                heroStatusChip.setText(chipText);
+                heroStatusChip.setTextColor(running ? pal.ok : pal.textSub);
+                heroStatusChip.setBackground(roundBg(
+                        running ? alpha(pal.ok, 34) : pal.cardAlt, 24));
+            }
         }
         String shizuku;
         if (shizukuUp()) {
@@ -2033,7 +2070,7 @@ public class MainActivity extends Activity {
         } else {
             shizuku = "Shizuku: 未検知";
         }
-        String last = WatchService.lastTrigger.isEmpty()
+        String last = (WatchService.lastTrigger == null || WatchService.lastTrigger.isEmpty())
                 ? "" : "\n最後のトリガー: " + WatchService.lastTrigger;
         heroSub.setText(WatchService.message + "\n" + shizuku + last);
         toggleBtn.setText(running ? "停止" : "開始");

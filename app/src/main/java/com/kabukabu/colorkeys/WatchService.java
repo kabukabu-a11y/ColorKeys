@@ -204,10 +204,18 @@ public class WatchService extends Service {
         }
     }
 
+    /** binderExec is shut down in onDestroy; a callback racing the
+     *  destroy must not crash on RejectedExecutionException. */
+    private void binderRun(Runnable r) {
+        try {
+            binderExec.execute(r);
+        } catch (java.util.concurrent.RejectedExecutionException ignored) {}
+    }
+
     private void configureDirect() {
         IKeyService s = service;
         if (s == null) return;
-        binderExec.execute(() -> {
+        binderRun(() -> {
             try { s.configure(Config.toJson(this)); } catch (RemoteException ignored) {}
         });
     }
@@ -294,7 +302,7 @@ public class WatchService extends Service {
             rebindAttempts = 0;
             message = "稼働中";
             notifyTile();
-            binderExec.execute(() -> {
+            binderRun(() -> {
                 try {
                     s.setCallback(callback);
                     s.configure(Config.toJson(WatchService.this));
@@ -358,7 +366,7 @@ public class WatchService extends Service {
         final boolean fCharging = isCharging();
         KeyguardManager kg = getSystemService(KeyguardManager.class);
         final boolean fLocked = kg != null && kg.isKeyguardLocked();
-        binderExec.execute(() -> {
+        binderRun(() -> {
             try {
                 s.setDisplayState(fRot, fOn, near, fCharging, fLocked);
             } catch (RemoteException ignored) {}
@@ -425,6 +433,7 @@ public class WatchService extends Service {
     @Override public void onDestroy() {
         handler.removeCallbacks(giveUpWaiting);
         handler.removeCallbacks(rebind);
+        handler.removeCallbacks(bindTimeout);
         waitingForShizuku = false;
         if (proximityRegistered && sensorManager != null) {
             sensorManager.unregisterListener(proximityListener);
@@ -451,6 +460,7 @@ public class WatchService extends Service {
             service = null;
             message = "停止中";
         }
+        binderExec.shutdownNow();
         super.onDestroy();
     }
 
@@ -564,6 +574,8 @@ public class WatchService extends Service {
             return;
         }
         try {
+            running = true;
+            generation++;
             bindPending = true;
             Shizuku.bindUserService(args(getPackageName()), conn);
             handler.removeCallbacks(bindTimeout);
@@ -579,8 +591,6 @@ public class WatchService extends Service {
             stopSelf();
             return;
         }
-        running = true;
-        generation++;
         notifyTile();
         syncProximitySensor();
         Config.prefs(this).edit()
@@ -795,7 +805,7 @@ public class WatchService extends Service {
     private void diagLog(String msg) {
         IKeyService s = service;
         if (s == null) return;
-        binderExec.execute(() -> {
+        binderRun(() -> {
             try { s.log(msg); } catch (RemoteException ignored) {}
         });
     }
@@ -884,12 +894,14 @@ public class WatchService extends Service {
             }
             String out = shellSync("cmd wifi set-wifi-enabled "
                     + (on ? "disabled" : "enabled"));
-            if (out != null && (out.toLowerCase(java.util.Locale.US)
-                    .contains("error") || out.contains("Exception"))) {
-                shellSync("svc wifi " + (on ? "disable" : "enable"));
+            if (out == null || out.toLowerCase(java.util.Locale.US)
+                    .contains("error") || out.contains("Exception")) {
+                out = shellSync("svc wifi " + (on ? "disable" : "enable"));
             }
             diagLog("wifi_toggle " + (on ? "on->off" : "off->on") + " out=" + out);
-            toastAsync("Wi-Fi " + (on ? "OFF" : "ON"));
+            boolean ok = out != null && !out.toLowerCase(java.util.Locale.US)
+                    .contains("error") && !out.contains("Exception");
+            toastAsync(ok ? ("Wi-Fi " + (on ? "OFF" : "ON")) : "Wi-Fi の切替に失敗");
         }).start();
     }
 
@@ -909,7 +921,10 @@ public class WatchService extends Service {
             }
             diagLog("bluetooth_toggle " + (on ? "on->off" : "off->on")
                     + " out=" + out);
-            toastAsync("Bluetooth " + (on ? "OFF" : "ON"));
+            boolean ok = out != null && !out.toLowerCase(java.util.Locale.US)
+                    .contains("error") && !out.contains("Exception")
+                    && !out.toLowerCase(java.util.Locale.US).contains("unknown");
+            toastAsync(ok ? ("Bluetooth " + (on ? "OFF" : "ON")) : "Bluetooth の切替に失敗");
         }).start();
     }
 
@@ -1128,7 +1143,7 @@ public class WatchService extends Service {
     private boolean shell(String cmd) {
         IKeyService s = service;
         if (s == null) return false;
-        binderExec.execute(() -> {
+        binderRun(() -> {
             try { s.shell(cmd); } catch (RemoteException ignored) {}
         });
         return true;

@@ -27,6 +27,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -48,6 +49,7 @@ public class KeyService extends IKeyService.Stub {
     private static final int KEY_POWER = 116;
 
     private volatile boolean alive = true;
+    private final AtomicInteger walletGuardGen = new AtomicInteger();
     private volatile IActionCallback callback;
     private IBinder.DeathRecipient callbackDeath;
     private volatile String learnTarget = null;
@@ -383,16 +385,23 @@ public class KeyService extends IKeyService.Stub {
             });
             reader.setDaemon(true);
             reader.start();
+            try { p.getOutputStream().close(); } catch (Exception ignored) {}
             if (!p.waitFor(3, TimeUnit.SECONDS)) {
                 p.destroyForcibly();
                 log("shell timeout: " + cmd);
             }
             reader.join(500);
             synchronized (sb) { return sb.toString().trim(); }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return "error: " + e;
         } catch (Exception e) {
             return "error: " + e;
         } finally {
-            if (p != null) p.destroy();
+            if (p != null) {
+                try { p.getInputStream().close(); } catch (Exception ignored) {}
+                p.destroyForcibly();
+            }
         }
     }
 
@@ -431,9 +440,13 @@ public class KeyService extends IKeyService.Stub {
 
     // ---------- diagnostics ----------
 
+    private final SimpleDateFormat logFmt =
+            new SimpleDateFormat("HH:mm:ss.SSS", Locale.US);
+
     @Override public void log(String msg) {
-        String ts = new SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(new Date());
+        Date now = new Date();
         synchronized (diag) {
+            String ts = logFmt.format(now);
             diag.addLast(ts + " " + msg);
             while (diag.size() > 60) diag.removeFirst();
         }
@@ -529,11 +542,13 @@ public class KeyService extends IKeyService.Stub {
                     }
                 }
             }
-            p.waitFor(3, TimeUnit.SECONDS);
+            if (!p.waitFor(3, TimeUnit.SECONDS)) {
+                p.destroyForcibly();
+            }
         } catch (Exception e) {
             log("getevent query failed " + path + ": " + e.getMessage());
         } finally {
-            if (p != null) p.destroy();
+            if (p != null) p.destroyForcibly();
         }
         // Keep codes observed live before this (re)query, but only while
         // the node still belongs to the same device.
@@ -656,8 +671,8 @@ public class KeyService extends IKeyService.Stub {
             retryAfter.put(path, now + delay);
             deviceFds.remove(path);
             heldKeys.remove(path);
-            if (path.equals(grabbedPath)) {
-                synchronized (grabLock) { releaseCameraGrabLocked(); }
+            synchronized (grabLock) {
+                if (path.equals(grabbedPath)) releaseCameraGrabLocked();
             }
             deviceLines.remove(path);
             deviceBaseLines.remove(path);
@@ -1022,6 +1037,9 @@ public class KeyService extends IKeyService.Stub {
                     int code = u16(buf, o + 18);
                     int value = s32(buf, o + 20);
                     if (forward && !forwardEvent(frame, type, code, value)) {
+                        // Keep draining this buffer through onKey: the
+                        // events after the failed SYN are real presses
+                        // and must not be dropped with the grab.
                         forwardFailed = true;
                     }
                     if (type == EV_KEY) onKey(path, code, value, false);
@@ -1029,7 +1047,9 @@ public class KeyService extends IKeyService.Stub {
                 if (forwardFailed) break;
             }
         } catch (Exception e) {
-            if (grabIn == in) log("grab reader stopped " + path + ": " + e.getMessage());
+            synchronized (grabLock) {
+                if (grabIn == in) log("grab reader stopped " + path + ": " + e.getMessage());
+            }
         } finally {
             boolean mine;
             synchronized (grabLock) {
@@ -1208,9 +1228,12 @@ public class KeyService extends IKeyService.Stub {
         if (current && alive) {
             log("uinput forwarder exited unexpectedly");
             synchronized (grabLock) {
+                synchronized (fwdLock) {
+                    if (fwdProc != proc) return;
+                }
                 if (cameraGrabbed) releaseCameraGrabLocked();
+                stopForwarder();
             }
-            stopForwarder();
             try {
                 timer.schedule(this::requestGrabSync, 3000, TimeUnit.MILLISECONDS);
             } catch (RejectedExecutionException ignored) {}
@@ -1490,12 +1513,13 @@ public class KeyService extends IKeyService.Stub {
             log("key up code=" + code + " " + spruceName(code)
                     + (d != null ? " held=" + (now - d) + "ms" : ""));
         }
-        if (value == 1 && learnTarget != null && !touchKey) {
+        String armedTarget = learnTarget;
+        if (value == 1 && armedTarget != null && !touchKey) {
             if (now - learnArmedAt > 30000) {
                 learnTarget = null;
                 log("learn expired");
-            } else if (("snap".equals(learnTarget) && isSpruceCode(code))
-                    || ("camera".equals(learnTarget)
+            } else if (("snap".equals(armedTarget) && isSpruceCode(code))
+                    || ("camera".equals(armedTarget)
                             && ((code >= 735 && code <= 738)
                                 || isSpruceNonPress(code)))) {
                 // Wrong button pressed during learning (e.g. camera
@@ -1503,14 +1527,13 @@ public class KeyService extends IKeyService.Stub {
                 // touch/slide codes that arrive before the press code:
                 // keep waiting instead of consuming the learn slot.
                 log("learn ignored " + code + " " + spruceName(code)
-                        + " for " + learnTarget);
+                        + " for " + armedTarget);
             } else {
-                String target = learnTarget;
                 learnTarget = null;
-                log("learned " + target + " code=" + code + " (" + path + ")");
+                log("learned " + armedTarget + " code=" + code + " (" + path + ")");
                 IActionCallback cb = callback;
                 if (cb != null) {
-                    try { cb.onLearned(target, code); } catch (RemoteException ignored) {}
+                    try { cb.onLearned(armedTarget, code); } catch (RemoteException ignored) {}
                 }
                 return;
             }
@@ -1554,7 +1577,7 @@ public class KeyService extends IKeyService.Stub {
         if ("camera".equals(prefix) && now < cameraGestureUntil) {
             // trailing 722 of a gesture already handled via 723/724
             if (value == 1) log("camera press ignored (part of handled gesture)");
-            else heldCodes.remove(code);
+            else synchronized (heldCodes) { heldCodes.remove(code); }
             return;
         }
         // Only record raw /dev/input timestamp so logcat ACTION_UP isn't dropped
@@ -1569,19 +1592,21 @@ public class KeyService extends IKeyService.Stub {
             // (anything already fired cannot be taken back).
             String chord = null;
             int chordPartner = -1;
-            for (Map.Entry<Integer, Long> e : heldCodes.entrySet()) {
-                int other = e.getKey();
-                if (other == code) continue;
-                // A missed UP (reader restart) must not leave a
-                // phantom held key that chords forever.
-                if (now - e.getValue() > 10000) {
-                    heldCodes.remove(other);
-                    continue;
+            synchronized (heldCodes) {
+                for (Map.Entry<Integer, Long> e : heldCodes.entrySet()) {
+                    int other = e.getKey();
+                    if (other == code) continue;
+                    // A missed UP (reader restart) must not leave a
+                    // phantom held key that chords forever.
+                    if (now - e.getValue() > 10000) {
+                        heldCodes.remove(other);
+                        continue;
+                    }
+                    String c = chordFor(code, other);
+                    if (c != null && assigned(c)) { chord = c; chordPartner = other; break; }
                 }
-                String c = chordFor(code, other);
-                if (c != null && assigned(c)) { chord = c; chordPartner = other; break; }
+                heldCodes.put(code, now);
             }
-            heldCodes.put(code, now);
             if (chord != null) {
                 KeyState other = stateFor(chordPartner);
                 synchronized (st) {
@@ -1686,7 +1711,7 @@ public class KeyService extends IKeyService.Stub {
                 fireTrigger(prefix + "_long");
             }, longMs, TimeUnit.MILLISECONDS);
         } else {
-            heldCodes.remove(code);
+            synchronized (heldCodes) { heldCodes.remove(code); }
             String fire = null;
             synchronized (st) {
                 if (st.chordConsumed) {
@@ -1837,11 +1862,11 @@ public class KeyService extends IKeyService.Stub {
     }
 
     private void putSecure(String key, String value) {
-        shell("settings put secure " + key + " " + value);
         // Some OEM builds (OriginOS confirmed) silently ignore
         // `settings put`; writing through the settings provider as well
         // makes the value stick there too. Harmless where put works.
-        shell("content insert --uri content://settings/secure"
+        shell("settings put secure " + key + " " + value + "; "
+                + "content insert --uri content://settings/secure"
                 + " --bind name:s:" + key + " --bind value:s:" + value
                 + " >/dev/null 2>&1");
     }
@@ -2172,10 +2197,24 @@ public class KeyService extends IKeyService.Stub {
     }
 
     private boolean cameraActionAssigned() {
-        JSONObject a = actions;
-        java.util.Iterator<String> it = a.keys();
+        if (hasActionInRoot(actions, "camera")) return true;
+        return hasActionInNested(appOverrides, "camera")
+                || hasActionInNested(contextOverrides, "camera");
+    }
+
+    private static boolean hasActionInRoot(JSONObject obj, String action) {
+        java.util.Iterator<String> it = obj.keys();
         while (it.hasNext()) {
-            if (anyActionIs(it.next(), "camera")) return true;
+            if (action.equals(obj.optString(it.next(), ""))) return true;
+        }
+        return false;
+    }
+
+    private static boolean hasActionInNested(JSONObject root, String action) {
+        java.util.Iterator<String> it = root.keys();
+        while (it.hasNext()) {
+            JSONObject inner = root.optJSONObject(it.next());
+            if (inner != null && hasActionInRoot(inner, action)) return true;
         }
         return false;
     }
@@ -2334,18 +2373,21 @@ public class KeyService extends IKeyService.Stub {
     private static boolean processRunning(String pkg) {
         String[] pids = new File("/proc").list();
         if (pids == null) return false;
+        byte[] target = pkg.getBytes(java.nio.charset.StandardCharsets.US_ASCII);
         byte[] b = new byte[128];
         for (String pid : pids) {
             if (pid.isEmpty() || !Character.isDigit(pid.charAt(0))) continue;
             try (FileInputStream in = new FileInputStream("/proc/" + pid + "/cmdline")) {
                 int n = in.read(b);
-                if (n < pkg.length()) continue;
-                String s = new String(b, 0, n, "UTF-8");
-                if (s.startsWith(pkg)
-                        && (n == pkg.length() || b[pkg.length()] == 0
-                            || b[pkg.length()] == ':')) {
-                    return true;
+                if (n < target.length) continue;
+                if (n > target.length && b[target.length] != 0 && b[target.length] != ':') {
+                    continue;
                 }
+                boolean match = true;
+                for (int i = 0; i < target.length; i++) {
+                    if (b[i] != target[i]) { match = false; break; }
+                }
+                if (match) return true;
             } catch (Exception ignored) {}
         }
         return false;
@@ -2358,12 +2400,14 @@ public class KeyService extends IKeyService.Stub {
      *  idling in the background (cards, NFC) is no longer force-stopped
      *  on every double press. One thread, cheap checks. */
     private void startWalletGuard() {
+        final int gen = walletGuardGen.incrementAndGet();
         Thread t = new Thread(() -> {
             boolean wasRunning = processRunning(WALLET_PKG);
             boolean killed = false;
             long end = SystemClock.elapsedRealtime() + 1500;
             int round = 0;
-            while (alive && SystemClock.elapsedRealtime() < end) {
+            while (alive && walletGuardGen.get() == gen
+                    && SystemClock.elapsedRealtime() < end) {
                 String fg = foregroundPackage();
                 if (!fg.isEmpty() && isWalletPkg(fg)) {
                     log("wallet raced to foreground (" + fg

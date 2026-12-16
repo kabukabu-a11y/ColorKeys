@@ -5,12 +5,15 @@ import android.content.SharedPreferences;
 import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.Set;
+import java.util.regex.Pattern;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 /** Shared settings + trigger/action catalogue. */
 final class Config {
     private Config() {}
+    private static final Pattern PKG_PATTERN =
+            Pattern.compile("^(?!.*\\.\\.)[A-Za-z0-9._]+$");
 
     static SharedPreferences prefs(Context c) {
         return c.getSharedPreferences("colorkeys", Context.MODE_PRIVATE);
@@ -225,7 +228,7 @@ final class Config {
             while (outer.hasNext()) {
                 String ok = outer.next();
                 if (appKind) {
-                    if (!ok.matches("[A-Za-z0-9._]+")) continue;
+                    if (!PKG_PATTERN.matcher(ok).matches()) continue;
                 } else if (!isContext(ok)) {
                     continue;
                 }
@@ -338,7 +341,7 @@ final class Config {
     private static Object clampNum(Object v, int lo, int hi) {
         if (!(v instanceof Number)) return null;
         double d = ((Number) v).doubleValue();
-        if (Double.isNaN(d)) return null;
+        if (Double.isNaN(d) || Double.isInfinite(d)) return null;
         return Integer.valueOf((int) Math.max(lo, Math.min(hi, d)));
     }
 
