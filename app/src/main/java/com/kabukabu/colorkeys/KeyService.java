@@ -54,7 +54,9 @@ public class KeyService extends IKeyService.Stub {
     private volatile int navHoldMs = 350;
     private volatile int longMs = 500;
     private volatile int doubleMs = 350;
+    private volatile int cooldownMs = 0;
     private volatile JSONObject actions = new JSONObject();
+    private final Map<String, Long> lastFiredAt = new HashMap<>();
 
     private final ScheduledExecutorService timer =
             Executors.newSingleThreadScheduledExecutor(r -> {
@@ -88,6 +90,7 @@ public class KeyService extends IKeyService.Stub {
             navHoldMs = o.optInt("navHoldMs", navHoldMs);
             longMs = o.optInt("longMs", longMs);
             doubleMs = o.optInt("doubleMs", doubleMs);
+            cooldownMs = o.optInt("cooldownMs", cooldownMs);
             if (o.has("actions")) actions = o.getJSONObject("actions");
             log("configure snap=" + codeSnap + " camera=" + codeCamera
                     + " navHold=" + navHoldMs + "ms");
@@ -462,8 +465,19 @@ public class KeyService extends IKeyService.Stub {
 
     private void fireTrigger(String triggerId) {
         String action = actions.optString(triggerId, "none");
-        log("trigger " + triggerId + " -> " + action);
         if ("none".equals(action)) return;
+        if (cooldownMs > 0) {
+            long now = SystemClock.elapsedRealtime();
+            synchronized (lastFiredAt) {
+                Long last = lastFiredAt.get(triggerId);
+                if (last != null && now - last < cooldownMs) {
+                    log("trigger " + triggerId + " suppressed (cooldown)");
+                    return;
+                }
+                lastFiredAt.put(triggerId, now);
+            }
+        }
+        log("trigger " + triggerId + " -> " + action);
         boolean handled = false;
         if ("cts".equals(action)) handled = fireCts();
         else if ("gemini".equals(action)) handled = fireGemini();

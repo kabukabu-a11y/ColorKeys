@@ -32,7 +32,9 @@ public class WatchService extends Service {
     static final String ACTION_PUSH = "push";
     static final String ACTION_TEST_CTS = "test_cts";
     static final String ACTION_LEARN = "learn";
+    static final String ACTION_TEST_TRIGGER = "test_trigger";
     static final String EXTRA_TARGET = "target";
+    static final String EXTRA_TRIGGER = "trigger";
 
     static volatile IKeyService service;
     static volatile boolean running = false;
@@ -81,6 +83,7 @@ public class WatchService extends Service {
     private final IActionCallback callback = new IActionCallback.Stub() {
         @Override public void onTrigger(String triggerId, boolean handledInShell) {
             handler.post(() -> {
+                if (!Config.enabled(WatchService.this, triggerId)) return;
                 lastTrigger = triggerId;
                 if (Config.prefs(WatchService.this).getBoolean("vibrate", true)) vibrate();
                 if (!handledInShell) execute(triggerId);
@@ -146,6 +149,14 @@ public class WatchService extends Service {
             if (s != null && target != null) new Thread(() -> {
                 try { s.learn(target); } catch (RemoteException ignored) {}
             }).start();
+            return START_STICKY;
+        }
+        if (ACTION_TEST_TRIGGER.equals(action)) {
+            String trigger = intent.getStringExtra(EXTRA_TRIGGER);
+            if (trigger != null) {
+                lastTrigger = trigger + "（テスト）";
+                execute(trigger);
+            }
             return START_STICKY;
         }
         if (ACTION_PUSH.equals(action)) {
@@ -239,10 +250,12 @@ public class WatchService extends Service {
     private void vibrate() {
         Vibrator v = getSystemService(Vibrator.class);
         if (v == null) return;
+        int ms = Config.prefs(this).getInt("vibrateMs", 30);
+        if (ms <= 0) return;
         if (Build.VERSION.SDK_INT >= 26) {
-            v.vibrate(VibrationEffect.createOneShot(30, VibrationEffect.DEFAULT_AMPLITUDE));
+            v.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE));
         } else {
-            v.vibrate(30);
+            v.vibrate(ms);
         }
     }
 
@@ -266,15 +279,19 @@ public class WatchService extends Service {
             case "qs": shell("cmd statusbar expand-settings"); break;
             case "media": mediaKey(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE); break;
             case "next": mediaKey(KeyEvent.KEYCODE_MEDIA_NEXT); break;
+            case "prev": mediaKey(KeyEvent.KEYCODE_MEDIA_PREVIOUS); break;
+            case "media_stop": mediaKey(KeyEvent.KEYCODE_MEDIA_STOP); break;
             case "lock": shell("input keyevent 26"); break;
             case "app": {
-                String pkg = Config.prefs(this).getString("customAppPkg", "");
-                if (pkg != null && !pkg.isEmpty()) {
-                    Intent i = getPackageManager().getLaunchIntentForPackage(pkg);
-                    if (i != null) {
-                        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                        startActivity(i);
-                    }
+                String pkg = Config.appPkg(this, triggerId);
+                Intent i = pkg.isEmpty() ? null
+                        : getPackageManager().getLaunchIntentForPackage(pkg);
+                if (i != null) {
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(i);
+                } else {
+                    Toast.makeText(this, "指定アプリが開けない（未選択か削除済み）",
+                            Toast.LENGTH_LONG).show();
                 }
                 break;
             }

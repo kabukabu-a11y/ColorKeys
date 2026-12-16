@@ -40,6 +40,8 @@ final class Config {
         {"qs", "クイック設定を開く"},
         {"media", "再生 / 一時停止"},
         {"next", "次の曲"},
+        {"prev", "前の曲"},
+        {"media_stop", "メディア停止"},
         {"lock", "画面ロック"},
         {"app", "指定アプリを開く"},
     };
@@ -64,6 +66,33 @@ final class Config {
         return prefs(c).getString("action_" + trigger, defaultAction(trigger));
     }
 
+    static boolean enabled(Context c, String trigger) {
+        return prefs(c).getBoolean("enabled_" + trigger, true);
+    }
+
+    /** Per-trigger app for the "app" action, falling back to the old
+     *  single global choice (customAppPkg) from v0.1.x. */
+    static String appPkg(Context c, String trigger) {
+        String pkg = prefs(c).getString("appPkg_" + trigger, "");
+        if (pkg == null || pkg.isEmpty()) {
+            pkg = prefs(c).getString("customAppPkg", "");
+        }
+        return pkg == null ? "" : pkg;
+    }
+
+    static String appLabel(Context c, String trigger) {
+        String label = prefs(c).getString("appLabel_" + trigger, "");
+        if (label == null || label.isEmpty()) {
+            label = prefs(c).getString("customAppLabel", "");
+        }
+        return label == null ? "" : label;
+    }
+
+    static String triggerLabel(String trigger) {
+        for (String[] t : TRIGGERS) if (t[0].equals(trigger)) return t[1];
+        return trigger;
+    }
+
     /** JSON pushed to the shell-side service. */
     static String toJson(Context c) {
         SharedPreferences p = prefs(c);
@@ -74,8 +103,13 @@ final class Config {
             o.put("navHoldMs", p.getInt("navHoldMs", 350));
             o.put("longMs", p.getInt("longMs", 500));
             o.put("doubleMs", p.getInt("doubleMs", 350));
+            o.put("cooldownMs", p.getInt("cooldownMs", 0));
             JSONObject acts = new JSONObject();
-            for (String[] t : TRIGGERS) acts.put(t[0], action(c, t[0]));
+            for (String[] t : TRIGGERS) {
+                // Disabled triggers are sent as "none" so the shell-side
+                // double/single disambiguation stays correct too.
+                acts.put(t[0], enabled(c, t[0]) ? action(c, t[0]) : "none");
+            }
             o.put("actions", acts);
             return o.toString();
         } catch (Exception e) {

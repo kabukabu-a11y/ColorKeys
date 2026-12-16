@@ -28,7 +28,7 @@ DEPS_CP="$OUT/deps/shizuku-api/classes.jar:$OUT/deps/shizuku-provider/classes.ja
 "$BT/aapt2" link -I "$ANDROID_JAR" \
   --manifest app/src/main/AndroidManifest.xml \
   --java "$OUT/gen" \
-  --version-code 2 --version-name 0.1.1 \
+  --version-code 3 --version-name 0.2.0 \
   -o "$OUT/unsigned.apk" "$OUT/res.zip"
 
 # The liquidglass AAR references com.qmdeve.liquidglass.R$raw but ships no
@@ -84,6 +84,6 @@ fi
 mkdir -p "$HOME/workspace/your_files"
 "$BT/apksigner" sign --ks "$KS" --ks-key-alias colorkeys \
   --ks-pass "pass:$KS_PASS" --key-pass "pass:$KS_PASS" \
-  --out "$HOME/workspace/your_files/ColorKeys-0.1.1.apk" "$OUT/aligned.apk"
-"$BT/apksigner" verify --print-certs "$HOME/workspace/your_files/ColorKeys-0.1.1.apk" | head -3
-ls -la "$HOME/workspace/your_files/ColorKeys-0.1.1.apk"
+  --out "$HOME/workspace/your_files/ColorKeys-0.2.0.apk" "$OUT/aligned.apk"
+"$BT/apksigner" verify --print-certs "$HOME/workspace/your_files/ColorKeys-0.2.0.apk" | head -3
+ls -la "$HOME/workspace/your_files/ColorKeys-0.2.0.apk"

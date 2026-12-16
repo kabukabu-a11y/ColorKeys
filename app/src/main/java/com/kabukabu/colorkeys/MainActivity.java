@@ -8,9 +8,11 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
@@ -19,15 +21,21 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.provider.Settings;
+import android.text.Editable;
+import android.text.TextWatcher;
 import android.view.Choreographer;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.ViewGroup;
+import android.widget.BaseAdapter;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ListView;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.Switch;
@@ -35,7 +43,12 @@ import android.widget.TextView;
 import android.widget.Toast;
 import com.qmdeve.liquidglass.widget.LiquidGlassView;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
+import org.json.JSONObject;
 import rikka.shizuku.Shizuku;
 
 /**
@@ -47,7 +60,7 @@ public class MainActivity extends Activity {
 
     private SharedPreferences prefs;
     private Palette pal;
-    private TextView heroTitle, heroSub, diagView;
+    private TextView heroTitle, heroSub, diagView, setupStatus, defaultAppLabel;
     private Button toggleBtn;
     private int currentTab = 0;
     private View navIndicator;
@@ -287,7 +300,7 @@ public class MainActivity extends Activity {
         title.setTextColor(pal.text);
         bar.addView(title, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        bar.addView(badge("v0.1.1"));
+        bar.addView(badge("v0.2.0"));
         bar.addView(badge("ColorOS"));
         content.addView(bar);
 
@@ -647,36 +660,112 @@ public class MainActivity extends Activity {
 
         LinearLayout setup = card();
         setup.addView(sectionHeader("セットアップ"));
+        setupStatus = label("", 14f, true);
+        setup.addView(setupStatus);
         setup.addView(tonalButton("Shizuku権限を与える", this::grantShizuku));
         setup.addView(tonalButton("電池最適化を無効にする", this::requestBatteryExemption));
+        setup.addView(tonalButton("自動起動の設定を開く（ColorOS）",
+                this::openAutoStartSettings));
+        setup.addView(label(
+                "再起動後に自動で戻したい場合は、設定タブの「再起動後に自動開始」を"
+                + "入れたうえで、ColorOS側でもColorKeysの自動起動を許可してね。"
+                + "Shizuku自体の再起動も必要。", 13f, true));
         page.addView(setup);
+    }
+
+    private String actionButtonText(String triggerId) {
+        String action = Config.action(this, triggerId);
+        if ("app".equals(action)) {
+            String label = Config.appLabel(this, triggerId);
+            return label.isEmpty() ? "指定アプリ（未選択）" : "アプリ：" + label;
+        }
+        return Config.actionLabel(action);
     }
 
     private void buildTriggers(LinearLayout page) {
         LinearLayout card = card();
         card.addView(sectionHeader("トリガー → アクション"));
-        card.addView(label("各トリガーで何を開くか選べる。「なし」で無効。", 14f, true));
+        card.addView(label(
+                "各トリガーで何を開くか選べる。右のスイッチでトリガーごとに"
+                + "有効／無効も切り替えられる。「指定アプリを開く」を選ぶと"
+                + "検索付きのアプリ一覧が出る（ボタン長押しでもアプリを変更できる）。"
+                + "「テスト」でその場でアクションを試せる。", 14f, true));
         for (String[] t : Config.TRIGGERS) {
             String id = t[0];
-            LinearLayout row = new LinearLayout(this);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setPadding(0, dp(8), 0, dp(8));
+            LinearLayout box = new LinearLayout(this);
+            box.setOrientation(LinearLayout.VERTICAL);
+            box.setBackground(roundBg(pal.cardAlt, 14));
+            box.setPadding(dp(12), dp(10), dp(12), dp(10));
+            LinearLayout.LayoutParams boxLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            boxLp.topMargin = dp(8);
+            box.setLayoutParams(boxLp);
+
+            LinearLayout top = new LinearLayout(this);
+            top.setOrientation(LinearLayout.HORIZONTAL);
+            top.setGravity(Gravity.CENTER_VERTICAL);
             TextView name = new TextView(this);
             name.setText(t[1]);
             name.setTextSize(15f);
+            name.setTypeface(Typeface.DEFAULT_BOLD);
             name.setTextColor(pal.text);
-            row.addView(name, new LinearLayout.LayoutParams(
+            top.addView(name, new LinearLayout.LayoutParams(
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            Switch sw = new Switch(this);
+            sw.setChecked(Config.enabled(this, id));
+            top.addView(sw);
+            box.addView(top);
+
+            LinearLayout bottom = new LinearLayout(this);
+            bottom.setOrientation(LinearLayout.HORIZONTAL);
+            bottom.setGravity(Gravity.CENTER_VERTICAL);
             Button pick = new Button(this);
             pick.setAllCaps(false);
             pick.setTextSize(14f);
             pick.setTextColor(pal.onPrimaryContainer);
             pick.setBackground(roundBg(pal.primaryContainer, 14));
-            pick.setText(Config.actionLabel(Config.action(this, id)));
+            pick.setText(actionButtonText(id));
             pick.setOnClickListener(v -> pickAction(id, pick));
-            row.addView(pick);
-            card.addView(row);
+            pick.setOnLongClickListener(v -> {
+                if ("app".equals(Config.action(this, id))) {
+                    pickAppForTrigger(id, pick);
+                    return true;
+                }
+                return false;
+            });
+            LinearLayout.LayoutParams pickLp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            pickLp.topMargin = dp(6);
+            bottom.addView(pick, pickLp);
+            Button test = new Button(this);
+            test.setAllCaps(false);
+            test.setTextSize(14f);
+            test.setText("テスト");
+            test.setTextColor(pal.primary);
+            test.setBackground(roundBg(Color.TRANSPARENT, 14, pal.outline));
+            test.setOnClickListener(v -> testTrigger(id));
+            LinearLayout.LayoutParams testLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            testLp.leftMargin = dp(8);
+            testLp.topMargin = dp(6);
+            bottom.addView(test, testLp);
+            box.addView(bottom);
+
+            Runnable applyEnabled = () -> {
+                boolean on = Config.enabled(this, id);
+                box.setAlpha(on ? 1f : 0.55f);
+                pick.setEnabled(on);
+                test.setEnabled(on);
+            };
+            sw.setOnCheckedChangeListener((v, checked) -> {
+                prefs.edit().putBoolean("enabled_" + id, checked).apply();
+                applyEnabled.run();
+                WatchService.push(this);
+            });
+            applyEnabled.run();
+            card.addView(box);
         }
         page.addView(card);
 
@@ -694,6 +783,31 @@ public class MainActivity extends Activity {
         page.addView(learn);
     }
 
+    private void testTrigger(String triggerId) {
+        String action = Config.action(this, triggerId);
+        boolean needsShell = "cts".equals(action) || "gemini".equals(action)
+                || "screenshot".equals(action) || "home".equals(action)
+                || "recents".equals(action) || "notifications".equals(action)
+                || "qs".equals(action) || "lock".equals(action);
+        if (needsShell && !WatchService.running) {
+            toast("このアクションのテストは、先に開始してShizukuに接続してね");
+            return;
+        }
+        if ("none".equals(action)) {
+            toast("アクションが「なし」だよ");
+            return;
+        }
+        Intent i = new Intent(this, WatchService.class)
+                .setAction(WatchService.ACTION_TEST_TRIGGER)
+                .putExtra(WatchService.EXTRA_TRIGGER, triggerId);
+        try {
+            if (WatchService.running) startService(i);
+            else startForegroundService(i);
+        } catch (Throwable t) {
+            try { startService(i); } catch (Throwable ignored) {}
+        }
+    }
+
     private void pickAction(String triggerId, Button pick) {
         String[] labels = new String[Config.ACTIONS.length];
         int checked = 0;
@@ -703,15 +817,35 @@ public class MainActivity extends Activity {
             if (Config.ACTIONS[i][0].equals(cur)) checked = i;
         }
         new AlertDialog.Builder(this)
-                .setTitle("アクションを選ぶ")
+                .setTitle(Config.triggerLabel(triggerId) + " のアクション")
                 .setSingleChoiceItems(labels, checked, (d, which) -> {
                     String action = Config.ACTIONS[which][0];
-                    prefs.edit().putString("action_" + triggerId, action).apply();
-                    pick.setText(Config.actionLabel(action));
-                    WatchService.push(this);
                     d.dismiss();
+                    if ("app".equals(action)) {
+                        // Only switch to "app" once an app is actually
+                        // picked, so cancelling keeps the old action.
+                        pickAppForTrigger(triggerId, pick);
+                        return;
+                    }
+                    prefs.edit().putString("action_" + triggerId, action).apply();
+                    pick.setText(actionButtonText(triggerId));
+                    WatchService.push(this);
                 })
                 .show();
+    }
+
+    private void pickAppForTrigger(String triggerId, Button pick) {
+        pickAppDialog(Config.triggerLabel(triggerId) + " で開くアプリ",
+                Config.appPkg(this, triggerId), (pkg, label) -> {
+                    prefs.edit()
+                            .putString("action_" + triggerId, "app")
+                            .putString("appPkg_" + triggerId, pkg)
+                            .putString("appLabel_" + triggerId, label)
+                            .apply();
+                    pick.setText(actionButtonText(triggerId));
+                    WatchService.push(this);
+                    toast(label + " を指定した");
+                });
     }
 
     private void learn(String target) {
@@ -765,20 +899,48 @@ public class MainActivity extends Activity {
         LinearLayout card = card();
         card.addView(sectionHeader("設定"));
         card.addView(switchRow("vibrate", true, "発動時に振動"));
+        card.addView(sliderRow("vibrateMs", 30, 10, 150, "振動の長さ", "ms"));
         card.addView(switchRow("autoStart", false, "再起動後に自動開始（Shizuku再起動後）"));
         card.addView(sliderRow("navHoldMs", 350, 200, 800, "ナビバー長押し判定", "ms"));
         card.addView(sliderRow("longMs", 500, 300, 1000, "ボタン長押し判定", "ms"));
         card.addView(sliderRow("doubleMs", 350, 200, 600, "2回押しの間隔", "ms"));
+        card.addView(sliderRow("cooldownMs", 0, 0, 1500,
+                "誤爆防止クールダウン（0で無効）", "ms"));
         page.addView(card);
 
         LinearLayout appCard = card();
-        appCard.addView(sectionHeader("指定アプリ"));
+        appCard.addView(sectionHeader("指定アプリ（既定）"));
+        appCard.addView(label(
+                "開くアプリはトリガーごとに選べる（トリガータブで"
+                + "「指定アプリを開く」を選ぶ）。ここは、トリガー側で"
+                + "未選択のときに使う既定のアプリ。", 14f, true));
         String label = prefs.getString("customAppLabel", "");
-        appCard.addView(label(label == null || label.isEmpty()
-                ? "未選択（アクション「指定アプリを開く」で使う）"
-                : "現在：" + label, 14f, true));
-        appCard.addView(tonalButton("アプリを選ぶ", this::pickApp));
+        defaultAppLabel = label(label == null || label.isEmpty()
+                ? "既定：未選択" : "既定：" + label, 14f, true);
+        appCard.addView(defaultAppLabel);
+        appCard.addView(tonalButton("既定のアプリを選ぶ", () ->
+                pickAppDialog("既定で開くアプリ",
+                        prefs.getString("customAppPkg", ""), (pkg, appLabel) -> {
+                            prefs.edit()
+                                    .putString("customAppPkg", pkg)
+                                    .putString("customAppLabel", appLabel)
+                                    .apply();
+                            if (defaultAppLabel != null) {
+                                defaultAppLabel.setText("既定：" + appLabel);
+                            }
+                            toast(appLabel + " を既定にした");
+                        })));
         page.addView(appCard);
+
+        LinearLayout backup = card();
+        backup.addView(sectionHeader("設定の書き出し / 読み込み"));
+        backup.addView(label(
+                "設定をJSONでクリップボードへ書き出す／クリップボードから"
+                + "読み込む。機種変更や初期化の前にどうぞ。", 14f, true));
+        backup.addView(tonalButton("設定を書き出す（コピー）", this::exportSettings));
+        backup.addView(tonalButton("設定を読み込む（貼り付け）", this::importSettings));
+        backup.addView(outlinedButton("設定を初期状態に戻す", this::resetSettings));
+        page.addView(backup);
 
         LinearLayout about = card();
         about.addView(sectionHeader("注意"));
@@ -803,30 +965,273 @@ public class MainActivity extends Activity {
         page.addView(credits);
     }
 
-    private void pickApp() {
+    // ---- searchable app picker ----
+
+    private interface AppPicked {
+        void onPicked(String pkg, String label);
+    }
+
+    private static final class AppEntry {
+        final String pkg;
+        final String label;
+        final Drawable icon;
+        AppEntry(String pkg, String label, Drawable icon) {
+            this.pkg = pkg; this.label = label; this.icon = icon;
+        }
+    }
+
+    private List<AppEntry> appCache;
+
+    private List<AppEntry> loadApps() {
+        if (appCache != null) return appCache;
+        PackageManager pm = getPackageManager();
+        Intent main = new Intent(Intent.ACTION_MAIN)
+                .addCategory(Intent.CATEGORY_LAUNCHER);
+        List<ResolveInfo> infos = pm.queryIntentActivities(main, 0);
+        List<AppEntry> apps = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        for (ResolveInfo ri : infos) {
+            ApplicationInfo ai = ri.activityInfo.applicationInfo;
+            if (!seen.add(ai.packageName)) continue;
+            if (ai.packageName.equals(getPackageName())) continue;
+            Drawable icon = null;
+            try { icon = ai.loadIcon(pm); } catch (Throwable ignored) {}
+            apps.add(new AppEntry(ai.packageName,
+                    String.valueOf(ai.loadLabel(pm)), icon));
+        }
+        Collections.sort(apps, Comparator.comparing(
+                (AppEntry a) -> a.label.toLowerCase(java.util.Locale.ROOT)));
+        appCache = apps;
+        return apps;
+    }
+
+    private void pickAppDialog(String title, String currentPkg, AppPicked cb) {
+        toast("アプリ一覧を読み込み中…");
         new Thread(() -> {
-            PackageManager pm = getPackageManager();
-            Intent main = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
-            List<android.content.pm.ResolveInfo> infos =
-                    pm.queryIntentActivities(main, 0);
-            List<String> labels = new ArrayList<>();
-            List<String> pkgs = new ArrayList<>();
-            for (android.content.pm.ResolveInfo ri : infos) {
-                ApplicationInfo ai = ri.activityInfo.applicationInfo;
-                labels.add(String.valueOf(ai.loadLabel(pm)));
-                pkgs.add(ai.packageName);
-            }
-            handler.post(() -> new AlertDialog.Builder(this)
-                    .setTitle("アプリを選ぶ")
-                    .setItems(labels.toArray(new String[0]), (d, which) -> {
-                        prefs.edit()
-                                .putString("customAppPkg", pkgs.get(which))
-                                .putString("customAppLabel", labels.get(which))
-                                .apply();
-                        toast(labels.get(which) + " を指定した");
-                    })
-                    .show());
+            List<AppEntry> all = loadApps();
+            handler.post(() -> showAppDialog(title, currentPkg, all, cb));
         }).start();
+    }
+
+    private void showAppDialog(String title, String currentPkg,
+                               List<AppEntry> all, AppPicked cb) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(16), dp(8), dp(16), 0);
+        EditText search = new EditText(this);
+        search.setHint("アプリ名・パッケージ名で検索");
+        search.setSingleLine(true);
+        box.addView(search);
+        ListView list = new ListView(this);
+        List<AppEntry> filtered = new ArrayList<>(all);
+        BaseAdapter adapter = new BaseAdapter() {
+            @Override public int getCount() { return filtered.size(); }
+            @Override public Object getItem(int i) { return filtered.get(i); }
+            @Override public long getItemId(int i) { return i; }
+            @Override public View getView(int i, View convert, ViewGroup parent) {
+                LinearLayout row;
+                ImageView iconView;
+                TextView labelView, pkgView;
+                if (convert instanceof LinearLayout) {
+                    row = (LinearLayout) convert;
+                    iconView = (ImageView) row.getChildAt(0);
+                    LinearLayout texts = (LinearLayout) row.getChildAt(1);
+                    labelView = (TextView) texts.getChildAt(0);
+                    pkgView = (TextView) texts.getChildAt(1);
+                } else {
+                    row = new LinearLayout(MainActivity.this);
+                    row.setOrientation(LinearLayout.HORIZONTAL);
+                    row.setGravity(Gravity.CENTER_VERTICAL);
+                    row.setPadding(dp(4), dp(8), dp(4), dp(8));
+                    iconView = new ImageView(MainActivity.this);
+                    row.addView(iconView, new LinearLayout.LayoutParams(dp(40), dp(40)));
+                    LinearLayout texts = new LinearLayout(MainActivity.this);
+                    texts.setOrientation(LinearLayout.VERTICAL);
+                    texts.setPadding(dp(12), 0, 0, 0);
+                    labelView = new TextView(MainActivity.this);
+                    labelView.setTextSize(15f);
+                    labelView.setTextColor(pal.text);
+                    labelView.setMaxLines(1);
+                    texts.addView(labelView);
+                    pkgView = new TextView(MainActivity.this);
+                    pkgView.setTextSize(11f);
+                    pkgView.setTextColor(pal.textSub);
+                    pkgView.setMaxLines(1);
+                    texts.addView(pkgView);
+                    row.addView(texts, new LinearLayout.LayoutParams(
+                            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                }
+                AppEntry e = filtered.get(i);
+                iconView.setImageDrawable(e.icon);
+                boolean current = e.pkg.equals(currentPkg);
+                labelView.setText(current ? e.label + "（現在）" : e.label);
+                labelView.setTypeface(current
+                        ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+                pkgView.setText(e.pkg);
+                return row;
+            }
+        };
+        list.setAdapter(adapter);
+        box.addView(list, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(420)));
+        search.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence c, int a, int b, int d) {}
+            @Override public void onTextChanged(CharSequence c, int a, int b, int d) {
+                String q = c.toString().trim().toLowerCase(java.util.Locale.ROOT);
+                filtered.clear();
+                for (AppEntry e : all) {
+                    if (q.isEmpty()
+                            || e.label.toLowerCase(java.util.Locale.ROOT).contains(q)
+                            || e.pkg.toLowerCase(java.util.Locale.ROOT).contains(q)) {
+                        filtered.add(e);
+                    }
+                }
+                adapter.notifyDataSetChanged();
+            }
+            @Override public void afterTextChanged(Editable e) {}
+        });
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setView(box)
+                .setNegativeButton("キャンセル", null)
+                .create();
+        list.setOnItemClickListener((parent, view, pos, id) -> {
+            AppEntry e = filtered.get(pos);
+            dialog.dismiss();
+            cb.onPicked(e.pkg, e.label);
+        });
+        dialog.show();
+    }
+
+    // ---- settings export / import / reset ----
+
+    private static final String[] RUNTIME_KEYS =
+            {"currentTab", "desiredRunning", "manualStop"};
+
+    private boolean isRuntimeKey(String key) {
+        for (String k : RUNTIME_KEYS) if (k.equals(key)) return true;
+        return false;
+    }
+
+    private void exportSettings() {
+        try {
+            JSONObject root = new JSONObject();
+            root.put("app", "ColorKeys");
+            root.put("version", 1);
+            JSONObject values = new JSONObject();
+            for (java.util.Map.Entry<String, ?> e : prefs.getAll().entrySet()) {
+                if (!isRuntimeKey(e.getKey())) values.put(e.getKey(), e.getValue());
+            }
+            root.put("prefs", values);
+            ClipboardManager cm = getSystemService(ClipboardManager.class);
+            if (cm != null) {
+                cm.setPrimaryClip(ClipData.newPlainText(
+                        "colorkeys-settings", root.toString(2)));
+                toast("設定をコピーした（" + values.length() + "件）");
+            }
+        } catch (Exception e) {
+            toast("書き出しに失敗: " + e.getMessage());
+        }
+    }
+
+    private void importSettings() {
+        ClipboardManager cm = getSystemService(ClipboardManager.class);
+        CharSequence text = null;
+        if (cm != null && cm.hasPrimaryClip()
+                && cm.getPrimaryClip().getItemCount() > 0) {
+            text = cm.getPrimaryClip().getItemAt(0).coerceToText(this);
+        }
+        if (text == null || text.toString().trim().isEmpty()) {
+            toast("クリップボードに設定JSONが無いよ");
+            return;
+        }
+        final JSONObject values;
+        try {
+            JSONObject root = new JSONObject(text.toString());
+            if (!"ColorKeys".equals(root.optString("app"))) {
+                toast("ColorKeysの設定JSONじゃないみたい");
+                return;
+            }
+            values = root.getJSONObject("prefs");
+        } catch (Exception e) {
+            toast("読み込みに失敗: JSONとして読めない");
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("設定を読み込む")
+                .setMessage(values.length() + "件の設定で上書きする。いい？")
+                .setPositiveButton("読み込む", (d, w) -> applyImported(values))
+                .setNegativeButton("キャンセル", null)
+                .show();
+    }
+
+    private void applyImported(JSONObject values) {
+        SharedPreferences.Editor ed = prefs.edit();
+        for (String key : new ArrayList<>(prefs.getAll().keySet())) {
+            if (!isRuntimeKey(key)) ed.remove(key);
+        }
+        java.util.Iterator<String> it = values.keys();
+        while (it.hasNext()) {
+            String key = it.next();
+            if (isRuntimeKey(key)) continue;
+            Object v = values.opt(key);
+            if (v instanceof Boolean) ed.putBoolean(key, (Boolean) v);
+            else if (v instanceof Number) ed.putInt(key, ((Number) v).intValue());
+            else if (v instanceof String) ed.putString(key, (String) v);
+        }
+        ed.apply();
+        appCache = null;
+        WatchService.push(this);
+        toast("設定を読み込んだ");
+        recreate();
+    }
+
+    private void resetSettings() {
+        new AlertDialog.Builder(this)
+                .setTitle("設定を初期状態に戻す")
+                .setMessage("トリガー割り当てや指定アプリも全部初期値に戻る。いい？")
+                .setPositiveButton("戻す", (d, w) -> {
+                    SharedPreferences.Editor ed = prefs.edit();
+                    for (String key : new ArrayList<>(prefs.getAll().keySet())) {
+                        if (!isRuntimeKey(key)) ed.remove(key);
+                    }
+                    ed.apply();
+                    WatchService.push(this);
+                    toast("初期状態に戻した");
+                    recreate();
+                })
+                .setNegativeButton("キャンセル", null)
+                .show();
+    }
+
+    // ---- ColorOS autostart guidance ----
+
+    private void openAutoStartSettings() {
+        String[][] candidates = {
+            {"com.coloros.safecenter",
+             "com.coloros.safecenter.permission.startup.StartupAppListActivity"},
+            {"com.coloros.safecenter",
+             "com.coloros.safecenter.startupapp.StartupAppListActivity"},
+            {"com.oppo.safe",
+             "com.oppo.safe.permission.startup.StartupAppListActivity"},
+            {"com.coloros.privacypermissionsentry",
+             "com.coloros.privacypermissionsentry.PermissionTopActivity"},
+        };
+        for (String[] c : candidates) {
+            try {
+                Intent i = new Intent();
+                i.setClassName(c[0], c[1]);
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(i);
+                toast("ColorKeysの自動起動を許可してね");
+                return;
+            } catch (Exception ignored) {}
+        }
+        try {
+            startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:" + getPackageName())));
+            toast("アプリ情報から自動起動／電池の設定を確認してね");
+        } catch (Exception ignored) {}
     }
 
     // ---- actions ----
@@ -897,6 +1302,16 @@ public class MainActivity extends Activity {
                 ? "" : "\n最後のトリガー: " + WatchService.lastTrigger;
         heroSub.setText(WatchService.message + "\n" + shizuku + last);
         toggleBtn.setText(running ? "停止" : "開始");
+        if (setupStatus != null) {
+            PowerManager pm = getSystemService(PowerManager.class);
+            boolean batteryOk = pm != null
+                    && pm.isIgnoringBatteryOptimizations(getPackageName());
+            setupStatus.setText(
+                    "Shizuku許可：" + (shizukuGranted() ? "済み" : "未許可")
+                    + "\n電池最適化の除外：" + (batteryOk ? "済み" : "未除外")
+                    + "\n再起動後に自動開始："
+                    + (prefs.getBoolean("autoStart", false) ? "ON" : "OFF"));
+        }
     }
 
     private void toast(String msg) {
