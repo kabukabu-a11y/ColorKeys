@@ -88,6 +88,49 @@ final class Config {
         return label == null ? "" : label;
     }
 
+    static boolean isAction(String id) {
+        for (String[] a : ACTIONS) if (a[0].equals(id)) return true;
+        return false;
+    }
+
+    /**
+     * Validates one imported setting. Returns the value to store (numbers
+     * clamped to the UI ranges, as Integer) or null to drop the key.
+     */
+    static Object sanitizeImported(String key, Object v) {
+        switch (key) {
+            case "codeSnap":
+            case "codeCamera": return clampNum(v, 1, 0x2ff);
+            case "navHoldMs": return clampNum(v, 200, 800);
+            case "longMs": return clampNum(v, 300, 1000);
+            case "doubleMs": return clampNum(v, 200, 600);
+            case "cooldownMs": return clampNum(v, 0, 1500);
+            case "vibrateMs": return clampNum(v, 10, 150);
+            case "vibrate":
+            case "autoStart": return v instanceof Boolean ? v : null;
+            case "customAppPkg":
+            case "customAppLabel": return v instanceof String ? v : null;
+            default: break;
+        }
+        for (String[] t : TRIGGERS) {
+            if (key.equals("enabled_" + t[0])) return v instanceof Boolean ? v : null;
+            if (key.equals("action_" + t[0])) {
+                return (v instanceof String && isAction((String) v)) ? v : null;
+            }
+            if (key.equals("appPkg_" + t[0]) || key.equals("appLabel_" + t[0])) {
+                return v instanceof String ? v : null;
+            }
+        }
+        return null;
+    }
+
+    private static Object clampNum(Object v, int lo, int hi) {
+        if (!(v instanceof Number)) return null;
+        double d = ((Number) v).doubleValue();
+        if (Double.isNaN(d)) return null;
+        return Integer.valueOf((int) Math.max(lo, Math.min(hi, d)));
+    }
+
     static String triggerLabel(String trigger) {
         for (String[] t : TRIGGERS) if (t[0].equals(trigger)) return t[1];
         return trigger;

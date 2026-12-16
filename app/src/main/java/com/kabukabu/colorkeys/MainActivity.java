@@ -300,7 +300,7 @@ public class MainActivity extends Activity {
         title.setTextColor(pal.text);
         bar.addView(title, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        bar.addView(badge("v0.2.0"));
+        bar.addView(badge("v0.2.1"));
         bar.addView(badge("ColorOS"));
         content.addView(bar);
 
@@ -1009,7 +1009,12 @@ public class MainActivity extends Activity {
         toast("アプリ一覧を読み込み中…");
         new Thread(() -> {
             List<AppEntry> all = loadApps();
-            handler.post(() -> showAppDialog(title, currentPkg, all, cb));
+            handler.post(() -> {
+                // The list loads in the background; the activity may be gone
+                // by then and showing a dialog would crash (BadToken).
+                if (isFinishing() || isDestroyed()) return;
+                showAppDialog(title, currentPkg, all, cb);
+            });
         }).start();
     }
 
@@ -1157,10 +1162,29 @@ public class MainActivity extends Activity {
             toast("読み込みに失敗: JSONとして読めない");
             return;
         }
+        // Keep only known keys with the right type (numbers clamped to the
+        // slider ranges). A wrong type used to be stored as-is and made the
+        // app crash on every launch (ClassCastException in getBoolean etc.).
+        final JSONObject clean = new JSONObject();
+        java.util.Iterator<String> keys = values.keys();
+        while (keys.hasNext()) {
+            String key = keys.next();
+            if (isRuntimeKey(key)) continue;
+            Object v = Config.sanitizeImported(key, values.opt(key));
+            if (v == null) continue;
+            try { clean.put(key, v); } catch (Exception ignored) {}
+        }
+        int skipped = values.length() - clean.length();
+        if (clean.length() == 0) {
+            toast("読み込める設定が無かった");
+            return;
+        }
         new AlertDialog.Builder(this)
                 .setTitle("設定を読み込む")
-                .setMessage(values.length() + "件の設定で上書きする。いい？")
-                .setPositiveButton("読み込む", (d, w) -> applyImported(values))
+                .setMessage(clean.length() + "件の設定で上書きする。"
+                        + (skipped > 0 ? "（読めない項目" + skipped + "件は無視）" : "")
+                        + "いい？")
+                .setPositiveButton("読み込む", (d, w) -> applyImported(clean))
                 .setNegativeButton("キャンセル", null)
                 .show();
     }

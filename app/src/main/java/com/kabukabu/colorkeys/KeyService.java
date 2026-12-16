@@ -15,7 +15,10 @@ import java.util.Date;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import org.json.JSONObject;
@@ -46,6 +49,7 @@ public class KeyService extends IKeyService.Stub {
 
     private volatile boolean alive = true;
     private volatile IActionCallback callback;
+    private IBinder.DeathRecipient callbackDeath;
     private volatile String learnTarget = null;
 
     // config (pushed from the app)
@@ -65,6 +69,21 @@ public class KeyService extends IKeyService.Stub {
                 return t;
             });
 
+    // Actions run here, never on a reader/timer thread or under a key
+    // lock, so a slow binder call cannot stall input handling.
+    private final ExecutorService dispatcher =
+            Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "ck-fire");
+                t.setDaemon(true);
+                return t;
+            });
+
+    // path -> reader running; path -> earliest retry time after a failure
+    private final Map<String, Boolean> activeReaders = new ConcurrentHashMap<>();
+    private final Map<String, Long> retryAfter = new ConcurrentHashMap<>();
+    private final Map<String, String> deviceLines = new ConcurrentHashMap<>();
+    private final Map<String, Boolean> openFailLogged = new ConcurrentHashMap<>();
+
     private final ArrayDeque<String> diag = new ArrayDeque<>();
     private volatile String lastCts = "未実行";
     private volatile String devicesInfo = "未検出";
@@ -72,7 +91,7 @@ public class KeyService extends IKeyService.Stub {
 
     public KeyService() {
         log("service start uid=" + android.os.Process.myUid());
-        Thread t = new Thread(this::startReaders, "ck-init");
+        Thread t = new Thread(this::scanLoop, "ck-scan");
         t.setDaemon(true);
         t.start();
         Thread lt = new Thread(this::logcatSnapWatcher, "ck-logcat");
@@ -111,7 +130,27 @@ public class KeyService extends IKeyService.Stub {
         return sb.toString();
     }
 
-    @Override public void setCallback(IActionCallback cb) { callback = cb; }
+    @Override public synchronized void setCallback(IActionCallback cb) {
+        IActionCallback old = callback;
+        if (old != null && callbackDeath != null) {
+            try { old.asBinder().unlinkToDeath(callbackDeath, 0); } catch (Exception ignored) {}
+        }
+        callbackDeath = null;
+        callback = cb;
+        if (cb == null) return;
+        IBinder.DeathRecipient dr = () -> {
+            synchronized (KeyService.this) {
+                if (callback == cb) { callback = null; callbackDeath = null; }
+            }
+            log("app callback died");
+        };
+        try {
+            cb.asBinder().linkToDeath(dr, 0);
+            callbackDeath = dr;
+        } catch (RemoteException e) {
+            callback = null; // already dead
+        }
+    }
 
     @Override public void learn(String target) {
         learnTarget = target;
@@ -122,8 +161,11 @@ public class KeyService extends IKeyService.Stub {
     @Override public boolean triggerGemini() { return fireGemini(); }
 
     @Override public String shell(String cmd) {
+        Process p = null;
         try {
-            Process p = Runtime.getRuntime().exec(new String[]{"sh", "-c", cmd});
+            // stderr merged so a chatty command cannot fill an unread pipe
+            // and hang; the process is always destroyed afterwards.
+            p = new ProcessBuilder("sh", "-c", cmd).redirectErrorStream(true).start();
             StringBuilder sb = new StringBuilder();
             try (BufferedReader r = new BufferedReader(
                     new InputStreamReader(p.getInputStream()))) {
@@ -134,12 +176,15 @@ public class KeyService extends IKeyService.Stub {
             return sb.toString().trim();
         } catch (Exception e) {
             return "error: " + e;
+        } finally {
+            if (p != null) p.destroy();
         }
     }
 
     @Override public void destroy() {
         alive = false;
         timer.shutdownNow();
+        dispatcher.shutdownNow();
         log("service destroy");
         System.exit(0);
     }
@@ -156,34 +201,53 @@ public class KeyService extends IKeyService.Stub {
 
     // ---------- device discovery / readers ----------
 
-    private void startReaders() {
-        StringBuilder info = new StringBuilder();
-        int readers = 0;
-        for (int i = 0; i < 32; i++) {
-            File dev = new File("/dev/input/event" + i);
-            if (!dev.exists()) continue;
-            int[] absMax = queryAbsMax(dev.getPath());
-            boolean isTouch = absMax[0] > 0 && absMax[1] > 0;
-            info.append(dev.getPath());
-            if (isTouch) info.append(" touch maxX=").append(absMax[0])
-                    .append(" maxY=").append(absMax[1]);
-            info.append('\n');
-            final String path = dev.getPath();
-            final int maxX = absMax[0], maxY = absMax[1];
-            Thread t = new Thread(() -> readDevice(path, maxX, maxY), "ck-" + path);
+    /**
+     * Keeps one reader per /dev/input node. Rescans periodically so a node
+     * that disappears and comes back (touch IC re-probed after sleep, a
+     * reader that hit a read error) gets a fresh reader instead of staying
+     * dead until the service restarts.
+     */
+    private void scanLoop() {
+        boolean first = true;
+        while (alive) {
+            int started = scanDevices();
+            if (first) { log("readers=" + started); first = false; }
+            try { Thread.sleep(3000); } catch (InterruptedException e) { return; }
+        }
+    }
+
+    private int scanDevices() {
+        int started = 0;
+        long now = SystemClock.elapsedRealtime();
+        for (int i = 0; i < 64; i++) {
+            final String path = "/dev/input/event" + i;
+            if (!new File(path).exists()) continue;
+            Long retry = retryAfter.get(path);
+            if (retry != null && now < retry) continue;
+            if (activeReaders.putIfAbsent(path, Boolean.TRUE) != null) continue;
+            Thread t = new Thread(() -> readDevice(path), "ck-" + path);
             t.setDaemon(true);
             t.start();
-            readers++;
+            started++;
+        }
+        return started;
+    }
+
+    private void updateDevicesInfo() {
+        StringBuilder info = new StringBuilder();
+        for (int i = 0; i < 64; i++) {
+            String line = deviceLines.get("/dev/input/event" + i);
+            if (line != null) info.append(line).append('\n');
         }
         devicesInfo = info.length() == 0 ? "入力デバイスなし" : info.toString().trim();
-        log("readers=" + readers);
     }
 
     /** Parse `getevent -lp` for ABS_MT_POSITION_X/Y max values. */
     private int[] queryAbsMax(String path) {
         int maxX = 0, maxY = 0;
+        Process p = null;
         try {
-            Process p = Runtime.getRuntime().exec(new String[]{"getevent", "-lp", path});
+            p = new ProcessBuilder("getevent", "-lp", path).redirectErrorStream(true).start();
             try (BufferedReader r = new BufferedReader(
                     new InputStreamReader(p.getInputStream()))) {
                 String line;
@@ -195,6 +259,8 @@ public class KeyService extends IKeyService.Stub {
             p.waitFor(3, TimeUnit.SECONDS);
         } catch (Exception e) {
             log("getevent query failed " + path + ": " + e.getMessage());
+        } finally {
+            if (p != null) p.destroy();
         }
         return new int[]{maxX, maxY};
     }
@@ -209,25 +275,49 @@ public class KeyService extends IKeyService.Stub {
         catch (Exception e) { return 0; }
     }
 
-    private void readDevice(String path, int maxX, int maxY) {
-        TouchState touch = (maxX > 0 && maxY > 0) ? new TouchState(maxX, maxY) : null;
-        byte[] buf = new byte[24 * 64];
-        try (FileInputStream in = new FileInputStream(path)) {
-            log("reading " + path + (touch != null ? " (touch)" : ""));
-            while (alive) {
-                int n = in.read(buf);
-                if (n <= 0) break;
-                for (int o = 0; o + 24 <= n; o += 24) {
-                    int type = u16(buf, o + 16);
-                    int code = u16(buf, o + 18);
-                    int value = s32(buf, o + 20);
-                    if (type == EV_KEY) onKey(path, code, value);
-                    else if (type == EV_ABS && touch != null) touch.onAbs(code, value);
-                    else if (type == EV_SYN && touch != null) touch.onFrame();
+    private void readDevice(String path) {
+        boolean opened = false;
+        long openedAt = 0;
+        try {
+            int[] absMax = queryAbsMax(path);
+            int maxX = absMax[0], maxY = absMax[1];
+            TouchState touch = (maxX > 0 && maxY > 0) ? new TouchState(maxX, maxY) : null;
+            byte[] buf = new byte[24 * 64];
+            try (FileInputStream in = new FileInputStream(path)) {
+                opened = true;
+                openedAt = SystemClock.elapsedRealtime();
+                openFailLogged.remove(path);
+                deviceLines.put(path, touch != null
+                        ? path + " touch maxX=" + maxX + " maxY=" + maxY : path);
+                updateDevicesInfo();
+                log("reading " + path + (touch != null ? " (touch)" : ""));
+                while (alive) {
+                    int n = in.read(buf);
+                    if (n <= 0) break;
+                    for (int o = 0; o + 24 <= n; o += 24) {
+                        int type = u16(buf, o + 16);
+                        int code = u16(buf, o + 18);
+                        int value = s32(buf, o + 20);
+                        if (type == EV_KEY) onKey(path, code, value, touch != null);
+                        else if (type == EV_ABS && touch != null) touch.onAbs(code, value);
+                        else if (type == EV_SYN && touch != null) touch.onFrame();
+                    }
                 }
             }
         } catch (Exception e) {
-            log("reader stopped " + path + ": " + e.getMessage());
+            if (opened || openFailLogged.putIfAbsent(path, Boolean.TRUE) == null) {
+                log("reader stopped " + path + ": " + e.getMessage());
+            }
+        } finally {
+            // A node that worked for a while gets retried soon (it vanished
+            // or errored after sleep); one that fails at once or cannot be
+            // opened is retried rarely, so it cannot spin.
+            long now = SystemClock.elapsedRealtime();
+            long delay = !opened ? 60000 : (now - openedAt > 10000 ? 1000 : 30000);
+            retryAfter.put(path, now + delay);
+            deviceLines.remove(path);
+            updateDevicesInfo();
+            activeReaders.remove(path);
         }
     }
 
@@ -349,7 +439,9 @@ public class KeyService extends IKeyService.Stub {
         long downAt = 0;
         long lastUpAt = 0;
         boolean longFired = false;
-        int pendingToken = 0;
+        boolean singlePending = false; // first press done, waiting for a second
+        boolean secondPress = false;   // current press is the 2nd of a double
+        int token = 0;                 // bumps to cancel a scheduled single
     }
 
     private final Map<Integer, KeyState> keyStates = new HashMap<>();
@@ -361,9 +453,16 @@ public class KeyService extends IKeyService.Stub {
         return null;
     }
 
-    private void onKey(String path, int code, int value) {
+    private boolean assigned(String triggerId) {
+        return !"none".equals(actions.optString(triggerId, "none"));
+    }
+
+    private void onKey(String path, int code, int value, boolean fromTouch) {
         if (value != 0 && value != 1) return; // ignore autorepeat (2)
-        if (value == 1 && learnTarget != null) {
+        // Touchscreens report BTN_TOUCH / BTN_TOOL_* (0x140-0x14f) on every
+        // touch; they must never be learned or logged as button presses.
+        boolean touchKey = fromTouch || (code >= 0x140 && code <= 0x14f);
+        if (value == 1 && learnTarget != null && !touchKey) {
             String target = learnTarget;
             learnTarget = null;
             log("learned " + target + " code=" + code + " (" + path + ")");
@@ -375,7 +474,7 @@ public class KeyService extends IKeyService.Stub {
         }
         String prefix = prefixFor(code);
         if (prefix == null) {
-            if (value == 1) log("key down code=" + code + " (" + path + ")");
+            if (value == 1 && !touchKey) log("key down code=" + code + " (" + path + ")");
             return;
         }
         if ("snap".equals(prefix)) lastSnapInputAt = SystemClock.elapsedRealtime();
@@ -388,46 +487,56 @@ public class KeyService extends IKeyService.Stub {
             synchronized (st) {
                 st.downAt = now;
                 st.longFired = false;
+                // Decide "second press of a double" on the second DOWN, so a
+                // slow second press is not split into two singles.
+                if (st.singlePending && now - st.lastUpAt <= doubleMs) {
+                    st.singlePending = false;
+                    st.token++; // cancel the pending single
+                    st.secondPress = true;
+                } else {
+                    st.secondPress = false;
+                }
             }
             final long myDown = now;
             timer.schedule(() -> {
+                boolean firstTapToo;
                 synchronized (st) {
                     if (st.downAt != myDown || st.longFired) return;
+                    // Long not assigned: let the release count as a press.
+                    if (!assigned(prefix + "_long")) return;
                     st.longFired = true;
-                    st.pendingToken++; // cancel any pending single
+                    firstTapToo = st.secondPress;
+                    st.secondPress = false;
                 }
+                if (firstTapToo) fireTrigger(prefix + "_single");
                 fireTrigger(prefix + "_long");
             }, longMs, TimeUnit.MILLISECONDS);
         } else {
-            boolean wasLong;
+            String fire = null;
             synchronized (st) {
-                wasLong = st.longFired;
+                if (st.downAt == 0) return; // stray UP (no DOWN seen)
+                boolean wasLong = st.longFired;
                 st.downAt = 0;
-            }
-            if (wasLong) return;
-            boolean doubleAssigned = !"none".equals(actions.optString(prefix + "_double", "none"));
-            synchronized (st) {
-                if (doubleAssigned && st.pendingToken > 0
-                        && now - st.lastUpAt <= doubleMs + 400) {
-                    st.pendingToken = 0;
+                if (wasLong) return;
+                if (st.secondPress) {
+                    st.secondPress = false;
+                    fire = prefix + "_double";
+                } else if (!assigned(prefix + "_double")) {
+                    fire = prefix + "_single";
+                } else {
+                    st.singlePending = true;
                     st.lastUpAt = now;
-                    fireTrigger(prefix + "_double");
-                    return;
+                    final int token = ++st.token;
+                    timer.schedule(() -> {
+                        synchronized (st) {
+                            if (st.token != token || !st.singlePending) return;
+                            st.singlePending = false;
+                        }
+                        fireTrigger(prefix + "_single");
+                    }, doubleMs, TimeUnit.MILLISECONDS);
                 }
-                st.lastUpAt = now;
-                if (!doubleAssigned) {
-                    fireTrigger(prefix + "_single");
-                    return;
-                }
-                int token = ++st.pendingToken;
-                timer.schedule(() -> {
-                    synchronized (st) {
-                        if (st.pendingToken != token) return;
-                        st.pendingToken = 0;
-                    }
-                    fireTrigger(prefix + "_single");
-                }, doubleMs, TimeUnit.MILLISECONDS);
             }
+            if (fire != null) fireTrigger(fire);
         }
     }
 
@@ -437,33 +546,57 @@ public class KeyService extends IKeyService.Stub {
      * input node already delivered the press, the log line is ignored.
      */
     private void logcatSnapWatcher() {
-        try {
-            Process p = Runtime.getRuntime().exec(new String[]{
-                    "logcat", "-v", "brief", "-T", "1",
-                    "*:S", "KEYLOG_PhoneWindowManagerExtImpl:V"});
-            try (BufferedReader r = new BufferedReader(
-                    new InputStreamReader(p.getInputStream()))) {
-                String line;
-                while (alive && (line = r.readLine()) != null) {
-                    if (!line.contains("KEYCODE_ACTION_BUTTON_CLICK")) continue;
-                    if (line.contains("ACTION_DOWN")) {
-                        if (SystemClock.elapsedRealtime() - lastSnapInputAt < 1000) continue;
-                        log("snap via logcat (down)");
-                        onKey("logcat", codeSnap, 1);
-                    } else if (line.contains("ACTION_UP")) {
-                        if (SystemClock.elapsedRealtime() - lastSnapInputAt < 1000) continue;
-                        onKey("logcat", codeSnap, 0);
+        boolean failLogged = false;
+        while (alive) {
+            Process p = null;
+            try {
+                // Start from "now": "-T 1" replayed the last old line, which
+                // fired a phantom Snap press on every service start.
+                long nowMs = System.currentTimeMillis();
+                String since = String.format(Locale.US, "%d.%03d", nowMs / 1000, nowMs % 1000);
+                p = new ProcessBuilder("logcat", "-v", "brief", "-T", since,
+                        "*:S", "KEYLOG_PhoneWindowManagerExtImpl:V")
+                        .redirectErrorStream(true).start();
+                try (BufferedReader r = new BufferedReader(
+                        new InputStreamReader(p.getInputStream()))) {
+                    String line;
+                    while (alive && (line = r.readLine()) != null) {
+                        if (!line.contains("KEYCODE_ACTION_BUTTON_CLICK")) continue;
+                        if (line.contains("ACTION_DOWN")) {
+                            if (SystemClock.elapsedRealtime() - lastSnapInputAt < 1000) continue;
+                            log("snap via logcat (down)");
+                            onKey("logcat", codeSnap, 1, false);
+                        } else if (line.contains("ACTION_UP")) {
+                            if (SystemClock.elapsedRealtime() - lastSnapInputAt < 1000) continue;
+                            onKey("logcat", codeSnap, 0, false);
+                        }
                     }
                 }
+            } catch (Exception e) {
+                if (!failLogged) {
+                    log("logcat watcher error: " + e.getMessage());
+                    failLogged = true;
+                }
+            } finally {
+                if (p != null) p.destroy();
             }
-        } catch (Exception e) {
-            log("logcat watcher stopped: " + e.getMessage());
+            // logcat exited (logd restart etc.): restart instead of giving up.
+            if (!alive) break;
+            try { Thread.sleep(3000); } catch (InterruptedException e) { return; }
         }
     }
 
     // ---------- trigger dispatch ----------
 
     private void fireTrigger(String triggerId) {
+        try {
+            dispatcher.execute(() -> doFire(triggerId));
+        } catch (RejectedExecutionException ignored) {
+            // service is being destroyed
+        }
+    }
+
+    private void doFire(String triggerId) {
         String action = actions.optString(triggerId, "none");
         if ("none".equals(action)) return;
         if (cooldownMs > 0) {
@@ -483,7 +616,11 @@ public class KeyService extends IKeyService.Stub {
         else if ("gemini".equals(action)) handled = fireGemini();
         IActionCallback cb = callback;
         if (cb != null) {
-            try { cb.onTrigger(triggerId, handled); } catch (RemoteException ignored) {}
+            try {
+                cb.onTrigger(triggerId, handled);
+            } catch (RemoteException e) {
+                log("app callback failed: " + e);
+            }
         } else if (!handled) {
             log("no app callback; action dropped: " + triggerId);
         }
@@ -517,9 +654,15 @@ public class KeyService extends IKeyService.Stub {
                 }
             }
             if (show == null) throw new NoSuchMethodException("showSessionFromSession");
-            Object r;
+            Object r = null;
             if (show.getParameterCount() == 4) {
-                r = show.invoke(vims, null, args, flags, "hyperOS_home");
+                // The tagged call may throw (unknown attribution tag); the
+                // untagged retry must still run in that case.
+                try {
+                    r = show.invoke(vims, null, args, flags, "hyperOS_home");
+                } catch (java.lang.reflect.InvocationTargetException e) {
+                    log("showSession(tag) threw: " + e.getCause());
+                }
                 if (!Boolean.TRUE.equals(r)) {
                     r = show.invoke(vims, null, args, flags, null);
                 }

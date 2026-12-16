@@ -42,7 +42,50 @@ public class WatchService extends Service {
     static volatile String lastTrigger = "";
 
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private boolean torchOn = false;
+    // Real torch state per camera id, kept in sync by the system callback
+    // (the QS tile or another app may change it behind our back).
+    private final java.util.Map<String, Boolean> torchState = new java.util.HashMap<>();
+    private CameraManager.TorchCallback torchCallback;
+    private boolean bindPending = false;
+    private boolean waitingForShizuku = false;
+
+    private static final long SHIZUKU_WAIT_MS = 60000;
+    private static final long REBIND_DELAY_MS = 2000;
+
+    private final Runnable giveUpWaiting = () -> {
+        if (!waitingForShizuku) return;
+        waitingForShizuku = false;
+        if (!shizukuUpQuiet()) {
+            message = "Shizukuが起動していない";
+            running = false;
+            stopForeground(STOP_FOREGROUND_REMOVE);
+            stopSelf();
+        }
+    };
+
+    private final Runnable rebind = () -> {
+        if (running && service == null && !bindPending) start();
+    };
+
+    // Shizuku came (back) up: finish a start that was waiting for it, or
+    // reconnect a session that was running when Shizuku died.
+    private final Shizuku.OnBinderReceivedListener binderReceived = () -> {
+        if (waitingForShizuku) {
+            waitingForShizuku = false;
+            handler.removeCallbacks(giveUpWaiting);
+            start();
+        } else if (running && service == null) {
+            handler.removeCallbacks(rebind);
+            handler.postDelayed(rebind, REBIND_DELAY_MS);
+        }
+    };
+
+    private final Shizuku.OnBinderDeadListener binderDead = () -> {
+        service = null;
+        bindPending = false;
+        handler.removeCallbacks(rebind);
+        if (running) message = "Shizukuが停止した（再起動を待っている）";
+    };
 
     static Shizuku.UserServiceArgs args(String pkg) {
         return new Shizuku.UserServiceArgs(
@@ -76,8 +119,14 @@ public class WatchService extends Service {
                 try { s.configure(Config.toJson(c)); } catch (RemoteException ignored) {}
             }).start();
         } else if (running) {
+            // Not connected: ask the service to reconnect (the new session
+            // gets the config in onServiceConnected).
             send(c, ACTION_PUSH);
         }
+    }
+
+    private static boolean shizukuUpQuiet() {
+        try { return Shizuku.pingBinder(); } catch (Throwable t) { return false; }
     }
 
     private final IActionCallback callback = new IActionCallback.Stub() {
@@ -106,21 +155,79 @@ public class WatchService extends Service {
 
     private final ServiceConnection conn = new ServiceConnection() {
         @Override public void onServiceConnected(ComponentName name, IBinder binder) {
-            service = IKeyService.Stub.asInterface(binder);
+            bindPending = false;
+            if (binder == null || !binder.pingBinder()) {
+                message = "接続に失敗（サービスが応答しない）";
+                if (running) handler.postDelayed(rebind, REBIND_DELAY_MS);
+                return;
+            }
+            IKeyService s = IKeyService.Stub.asInterface(binder);
+            service = s;
             message = "稼働中";
             new Thread(() -> {
                 try {
-                    service.setCallback(callback);
-                    service.configure(Config.toJson(WatchService.this));
+                    s.setCallback(callback);
+                    s.configure(Config.toJson(WatchService.this));
                 } catch (RemoteException ignored) {}
             }).start();
         }
 
         @Override public void onServiceDisconnected(ComponentName name) {
             service = null;
-            if (running) message = "切断された（Shizuku確認）";
+            bindPending = false;
+            if (running) {
+                message = "切断された（再接続中）";
+                // The shell process died but Shizuku may still be up:
+                // reconnect instead of staying "running" with no service.
+                handler.removeCallbacks(rebind);
+                handler.postDelayed(rebind, REBIND_DELAY_MS);
+            }
         }
     };
+
+    @Override public void onCreate() {
+        super.onCreate();
+        try {
+            Shizuku.addBinderReceivedListenerSticky(binderReceived);
+            Shizuku.addBinderDeadListener(binderDead);
+        } catch (Throwable ignored) {}
+        CameraManager cm = getSystemService(CameraManager.class);
+        if (cm != null) {
+            torchCallback = new CameraManager.TorchCallback() {
+                @Override public void onTorchModeChanged(String cameraId, boolean enabled) {
+                    torchState.put(cameraId, enabled);
+                }
+                @Override public void onTorchModeUnavailable(String cameraId) {
+                    torchState.put(cameraId, false);
+                }
+            };
+            try { cm.registerTorchCallback(torchCallback, handler); } catch (Throwable ignored) {}
+        }
+    }
+
+    @Override public void onDestroy() {
+        handler.removeCallbacks(giveUpWaiting);
+        handler.removeCallbacks(rebind);
+        waitingForShizuku = false;
+        try {
+            Shizuku.removeBinderReceivedListener(binderReceived);
+            Shizuku.removeBinderDeadListener(binderDead);
+        } catch (Throwable ignored) {}
+        CameraManager cm = getSystemService(CameraManager.class);
+        if (cm != null && torchCallback != null) {
+            try { cm.unregisterTorchCallback(torchCallback); } catch (Throwable ignored) {}
+        }
+        if (running) {
+            // Destroyed without our stop path: drop the connection so the
+            // static state does not claim a live session.
+            try { Shizuku.unbindUserService(args(getPackageName()), conn, false); }
+            catch (Throwable ignored) {}
+            running = false;
+            service = null;
+            message = "停止中";
+        }
+        super.onDestroy();
+    }
 
     @Override public IBinder onBind(Intent intent) { return null; }
 
@@ -141,7 +248,7 @@ public class WatchService extends Service {
                             Toast.LENGTH_LONG).show());
                 } catch (RemoteException ignored) {}
             }).start();
-            return START_STICKY;
+            return stopIfIdle(startId);
         }
         if (ACTION_LEARN.equals(action)) {
             IKeyService s = service;
@@ -149,7 +256,7 @@ public class WatchService extends Service {
             if (s != null && target != null) new Thread(() -> {
                 try { s.learn(target); } catch (RemoteException ignored) {}
             }).start();
-            return START_STICKY;
+            return stopIfIdle(startId);
         }
         if (ACTION_TEST_TRIGGER.equals(action)) {
             String trigger = intent.getStringExtra(EXTRA_TRIGGER);
@@ -157,18 +264,34 @@ public class WatchService extends Service {
                 lastTrigger = trigger + "（テスト）";
                 execute(trigger);
             }
-            return START_STICKY;
+            return stopIfIdle(startId);
         }
         if (ACTION_PUSH.equals(action)) {
-            push(this);
-            return START_STICKY;
+            // push() re-sends ACTION_PUSH while disconnected, so this must
+            // not call push() again (that looped forever); reconnect instead.
+            if (service != null) push(this);
+            else if (running && !bindPending) start();
+            return stopIfIdle(startId);
         }
         start();
         return START_STICKY;
     }
 
+    /** A test/learn/push intent may have started the service just for that
+     *  one job (startForegroundService); do not leave it in the foreground
+     *  with a "running" notification while nothing is running. */
+    private int stopIfIdle(int startId) {
+        if (!running && !waitingForShizuku) {
+            stopForeground(STOP_FOREGROUND_REMOVE);
+            stopSelf(startId);
+            return START_NOT_STICKY;
+        }
+        return START_STICKY;
+    }
+
     private void start() {
         if (running && service != null) { push(this); return; }
+        if (running && bindPending) return;
         boolean up, granted;
         try {
             up = Shizuku.pingBinder();
@@ -179,10 +302,19 @@ public class WatchService extends Service {
             granted = false;
         }
         if (!up) {
-            message = "Shizukuが起動していない";
-            running = false;
-            stopForeground(STOP_FOREGROUND_REMOVE);
-            stopSelf();
+            if (running) {
+                // Shizuku died while we were running: keep the session and
+                // reconnect when its binder comes back (binderReceived).
+                message = "Shizukuが停止した（再起動を待っている）";
+                return;
+            }
+            // Right after boot / process start the Shizuku binder arrives
+            // asynchronously; wait for it instead of giving up at once.
+            if (!waitingForShizuku) {
+                waitingForShizuku = true;
+                message = "Shizukuの起動を待っている…";
+                handler.postDelayed(giveUpWaiting, SHIZUKU_WAIT_MS);
+            }
             return;
         }
         if (!granted) {
@@ -193,8 +325,10 @@ public class WatchService extends Service {
             return;
         }
         try {
+            bindPending = true;
             Shizuku.bindUserService(args(getPackageName()), conn);
         } catch (Throwable t) {
+            bindPending = false;
             message = "接続に失敗: " + t.getMessage();
             running = false;
             stopForeground(STOP_FOREGROUND_REMOVE);
@@ -211,6 +345,10 @@ public class WatchService extends Service {
         IKeyService s = service;
         service = null;
         running = false;
+        bindPending = false;
+        waitingForShizuku = false;
+        handler.removeCallbacks(giveUpWaiting);
+        handler.removeCallbacks(rebind);
         Config.prefs(this).edit()
                 .putBoolean("desiredRunning", false).putBoolean("manualStop", true).apply();
         message = "停止中";
@@ -266,9 +404,21 @@ public class WatchService extends Service {
         switch (action) {
             case "none": break;
             case "camera": {
-                Intent i = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
-                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                try { startActivity(i); } catch (Exception e) { shell("input keyevent 27"); }
+                // STILL_IMAGE_CAMERA opens the camera app normally;
+                // IMAGE_CAPTURE was a "take one photo for the caller" request
+                // whose result nobody received. Launched from the shell when
+                // connected, because Android blocks activity starts from a
+                // background app service.
+                if (service != null) {
+                    shell("am start -a " + MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA
+                            + " || input keyevent 27");
+                } else {
+                    Intent i = new Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA);
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    try { startActivity(i); } catch (Exception e) {
+                        Toast.makeText(this, "カメラを開けなかった", Toast.LENGTH_LONG).show();
+                    }
+                }
                 break;
             }
             case "flashlight": toggleTorch(); break;
@@ -281,14 +431,26 @@ public class WatchService extends Service {
             case "next": mediaKey(KeyEvent.KEYCODE_MEDIA_NEXT); break;
             case "prev": mediaKey(KeyEvent.KEYCODE_MEDIA_PREVIOUS); break;
             case "media_stop": mediaKey(KeyEvent.KEYCODE_MEDIA_STOP); break;
-            case "lock": shell("input keyevent 26"); break;
+            // KEYCODE_SLEEP only turns the screen off; POWER (26) toggled it
+            // and woke the screen when fired while it was off.
+            case "lock": shell("input keyevent 223"); break;
             case "app": {
                 String pkg = Config.appPkg(this, triggerId);
                 Intent i = pkg.isEmpty() ? null
                         : getPackageManager().getLaunchIntentForPackage(pkg);
-                if (i != null) {
+                ComponentName cn = i != null ? i.getComponent() : null;
+                if (cn != null && service != null
+                        && cn.flattenToString().matches("[A-Za-z0-9._$/]+")) {
+                    // Background activity starts from this service are
+                    // blocked on Android 10+; the shell is allowed to.
+                    shell("am start -n '" + cn.flattenToString() + "'"
+                            + " -a android.intent.action.MAIN"
+                            + " -c android.intent.category.LAUNCHER -f 0x10200000");
+                } else if (i != null) {
                     i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    startActivity(i);
+                    try { startActivity(i); } catch (Exception e) {
+                        Toast.makeText(this, "指定アプリが開けない", Toast.LENGTH_LONG).show();
+                    }
                 } else {
                     Toast.makeText(this, "指定アプリが開けない（未選択か削除済み）",
                             Toast.LENGTH_LONG).show();
@@ -332,11 +494,15 @@ public class WatchService extends Service {
                 Boolean flash = cm.getCameraCharacteristics(id)
                         .get(android.hardware.camera2.CameraCharacteristics.FLASH_INFO_AVAILABLE);
                 if (Boolean.TRUE.equals(flash)) {
-                    torchOn = !torchOn;
-                    cm.setTorchMode(id, torchOn);
+                    boolean on = Boolean.TRUE.equals(torchState.get(id));
+                    cm.setTorchMode(id, !on);
+                    torchState.put(id, !on);
                     return;
                 }
             }
-        } catch (CameraAccessException ignored) {}
+        } catch (CameraAccessException | RuntimeException e) {
+            Toast.makeText(this, "ライトを切り替えられない（カメラ使用中など）",
+                    Toast.LENGTH_SHORT).show();
+        }
     }
 }
