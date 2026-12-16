@@ -89,6 +89,15 @@ public class KeyService extends IKeyService.Stub {
     private volatile long walletSnapAt = 0;
     private volatile boolean walletSnapRunning = false;
     private volatile String walletSnapFg = "";
+    // Optional hard disable of the ColorOS wallet (settings toggle,
+    // default off): pm disable-user / pm enable, synced from configure.
+    // cnWalletApplied is null until this process has synced once, so a
+    // never-touched toggle (JSON null) leaves the package alone, while
+    // an explicit on/off is (re-)applied on service start. Stopping the
+    // service deliberately does not undo it; the toggle is the way back.
+    private volatile boolean disableCnWallet = false;
+    private volatile Boolean cnWalletApplied = null;
+    private boolean cnWalletApplying = false;
     private volatile int timeStartMin = 22 * 60;
     private volatile int timeEndMin = 7 * 60;
     private final Map<String, Long> lastFiredAt = new HashMap<>();
@@ -303,6 +312,14 @@ public class KeyService extends IKeyService.Stub {
             }
             timeStartMin = clamp(o.optInt("timeStartMin", timeStartMin), 0, 1439);
             timeEndMin = clamp(o.optInt("timeEndMin", timeEndMin), 0, 1439);
+            // Tri-state: absent/null = toggle never touched, do not
+            // touch the package (unless this process disabled it and
+            // the setting vanished via import/reset, then re-enable).
+            if (o.has("disableCnWallet") && !o.isNull("disableCnWallet")) {
+                syncCnWallet(o.optBoolean("disableCnWallet", false));
+            } else if (Boolean.TRUE.equals(cnWalletApplied)) {
+                syncCnWallet(false);
+            }
             fwdRetryAt = 0;
             syncPowerDoubleGesture();
             requestGrabSync();
@@ -370,6 +387,8 @@ public class KeyService extends IKeyService.Stub {
           .append('\n');
         sb.append("lockscreen_show_wallet=")
           .append(getSecure("lockscreen_show_wallet")).append('\n');
+        sb.append("cn wallet disable: desired=").append(disableCnWallet)
+          .append(" applied=").append(cnWalletApplied).append('\n');
         sb.append("--- related settings keys ---\n")
           .append(relatedSettingsKeys()).append('\n');
         sb.append("--- recent ---\n");
@@ -1569,6 +1588,9 @@ public class KeyService extends IKeyService.Stub {
         if (lo == KEY_VOLUMEDOWN && hi == codeCamera) {
             return "chord_vol_down_camera";
         }
+        if (lo == KEY_VOLUMEUP && hi == KEY_POWER) {
+            return "chord_power_vol_up";
+        }
         return null;
     }
 
@@ -2460,6 +2482,7 @@ public class KeyService extends IKeyService.Stub {
         boolean handled = false;
         if ("cts".equals(action)) handled = fireCts();
         else if ("gemini".equals(action)) handled = fireGemini();
+        else if ("power_menu".equals(action)) handled = firePowerMenu();
         notifyApp(triggerId, action, handled);
     }
 
@@ -2869,17 +2892,56 @@ public class KeyService extends IKeyService.Stub {
         if (bad && mode != 0) shell(base);
     }
 
+    /** Sync the optional hard disable of the ColorOS wallet package.
+     *  Runs the pm command on its own thread (configure must not block
+     *  on it) and records the result in the diagnostics log. Repeated
+     *  configure pushes with the same value are no-ops; the first sync
+     *  in a process always applies, which is what re-applies the
+     *  disable on service start. */
+    private void syncCnWallet(boolean want) {
+        disableCnWallet = want;
+        synchronized (walletGuardGen) {
+            if (cnWalletApplying) return;
+            if (cnWalletApplied != null && cnWalletApplied == want) return;
+            cnWalletApplying = true;
+        }
+        Thread t = new Thread(() -> {
+            String cmd = want
+                    ? "pm disable-user --user 0 " + WALLET_PKG
+                    : "pm enable " + WALLET_PKG;
+            String out = shell(cmd);
+            boolean ok = out != null && (out.contains("disabled")
+                    || out.contains("enabled") || out.contains("new state"));
+            synchronized (walletGuardGen) {
+                cnWalletApplying = false;
+                if (ok) cnWalletApplied = want;
+            }
+            log("cn wallet " + (want ? "disable" : "enable") + ": "
+                    + (out == null || out.isEmpty() ? "(no output)" : out.trim())
+                    + (ok ? "" : " [unconfirmed]"));
+            // A toggle flipped while the pm command ran: sync again.
+            if (disableCnWallet != want) syncCnWallet(disableCnWallet);
+        }, "ck-cn-wallet");
+        t.setDaemon(true);
+        t.start();
+    }
+
     /** power double/triple -> any action: ColorOS's quick-service path
      *  may still open a wallet on top of whatever the action launched
      *  (the secure-settings suppression does not stop that path, and
      *  turning the wallet's own double-press setting off makes the
-     *  second press just turn the screen off). Watch for ~1.5 s and
-     *  only act on a wallet that this press brought up: one in front
-     *  (force-stop + intended target back to front) or a wallet
-     *  process that was not running at the first press. A wallet
-     *  idling in the background (cards, NFC) is not force-stopped.
-     *  Wallet-intended actions are not guarded. One thread, cheap
-     *  checks; never delays the action itself. */
+     *  second press just turn the screen off). Since v0.4.7 this is
+     *  pre-emptive, not reactive: the ColorOS wallet is force-stopped
+     *  blindly the moment the press fires (own thread, so the launch
+     *  is never delayed), then watched for ~2.5 s in case the system
+     *  path relaunches it -- a wallet that comes to the front is
+     *  force-stopped again with the intended target brought back, and
+     *  a wallet process that reappears is force-stopped again. This
+     *  also kills a wallet idling in the background (cards, NFC) on
+     *  every assigned power double/triple press; that is the point.
+     *  Wallet-intended actions are not guarded. The first press of a
+     *  sequence never force-stops anything, so a plain single press
+     *  (screen off) is untouched. */
     private void startWalletGuard(String triggerId, String action,
                                     long pressAt) {
         if (walletIntended(triggerId, action)) {
@@ -2906,26 +2968,39 @@ public class KeyService extends IKeyService.Stub {
                 log("wallet guard: first-press snapshot running=" + wasRunning
                         + " fg=" + walletSnapFg);
             }
-            boolean killed = false;
-            long end = SystemClock.elapsedRealtime() + 1500;
+            // Pre-emptive removal: do not wait for the wallet to race
+            // to the front. If the system path launches it after this,
+            // the polling below catches the relaunch.
+            shell("am force-stop " + WALLET_PKG);
+            log("wallet guard: blind force-stop " + WALLET_PKG
+                    + " trigger=" + triggerId + " action=" + action);
+            int restores = 0;
+            long end = SystemClock.elapsedRealtime() + 2500;
             int round = 0;
             while (alive && walletGuardGen.get() == gen
                     && SystemClock.elapsedRealtime() < end) {
                 String fg = foregroundPackage();
                 if (!fg.isEmpty() && isWalletPkg(fg)) {
-                    log("wallet raced to foreground (" + fg + ") trigger="
-                            + triggerId + " action=" + action
+                    log("wallet raced to foreground (" + fg
+                            + ") trigger=" + triggerId + " action=" + action
                             + "; force-stop + restore");
                     if (fg.matches("[A-Za-z0-9._]+")) shell("am force-stop " + fg);
-                    restoreAfterWallet(target, triggerId, action);
-                    killed = true;
-                } else if (!wasRunning && !killed && round % 4 == 0
-                        && processRunning(WALLET_PKG)) {
-                    log("wallet process started by the press trigger="
-                            + triggerId + " action=" + action
-                            + "; force-stop");
+                    if (!WALLET_PKG.equals(fg)) {
+                        shell("am force-stop " + WALLET_PKG);
+                    }
+                    // Cap re-fronting so a wallet that keeps relaunching
+                    // cannot fight the intended app forever; the
+                    // force-stops above continue for the whole watch.
+                    if (restores < 3) {
+                        restoreAfterWallet(target, triggerId, action);
+                        restores++;
+                    }
+                } else if (round % 5 == 0 && processRunning(WALLET_PKG)) {
+                    // Relaunched by the system path after the blind
+                    // force-stop (or the stop has not landed yet).
+                    log("wallet process (re)appeared trigger=" + triggerId
+                            + " action=" + action + "; force-stop");
                     shell("am force-stop " + WALLET_PKG);
-                    killed = true;
                 }
                 round++;
                 try { Thread.sleep(40); } catch (InterruptedException e) { return; }
@@ -2994,6 +3069,40 @@ public class KeyService extends IKeyService.Stub {
                 : lastCts;
         log("cts -> " + ok);
         return ok;
+    }
+
+    /** Power menu (global actions) via a synthetic long-press of the
+     *  power key. There is no accessibility service here, so
+     *  GLOBAL_ACTION_POWER_DIALOG is not available; the shell `input`
+     *  tool's --longpress is the route. Runs on its own thread (the
+     *  long-press injection itself takes ~0.5 s) and falls back to
+     *  other spellings only when the command reports an error, so a
+     *  menu that did open is never toggled twice. Whether the menu
+     *  actually appeared cannot be confirmed from here; the command
+     *  output is logged. Note the physical power press that fired
+     *  this may already have toggled the screen -- that system
+     *  behaviour cannot be stopped from observation-only key reading. */
+    private boolean firePowerMenu() {
+        Thread t = new Thread(() -> {
+            String[] cmds = {
+                "input keyevent --longpress 26",
+                "input keyevent --longpress KEYCODE_POWER",
+                "cmd input keyevent --longpress 26",
+            };
+            for (String cmd : cmds) {
+                String out = shell(cmd);
+                boolean bad = out == null || out.toLowerCase(Locale.US)
+                        .matches(".*(error|exception|unknown|usage|invalid).*");
+                log("power_menu: " + cmd + " -> "
+                        + (out == null || out.isEmpty() ? "(no output)" : out.trim())
+                        + (bad ? " [failed, trying next]" : ""));
+                if (!bad) return;
+            }
+            log("power_menu: all routes failed");
+        }, "ck-power-menu");
+        t.setDaemon(true);
+        t.start();
+        return true;
     }
 
     private boolean fireGemini() {

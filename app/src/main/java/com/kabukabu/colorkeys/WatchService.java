@@ -826,6 +826,7 @@ public class WatchService extends Service {
             case "intent": openIntentUri(triggerId); break;
             case "shortcut": openShortcut(triggerId); break;
             case "lock": shell("input keyevent 223"); break;
+            case "power_menu": showPowerMenu(); break;
             case "wallet": launchPackage("com.google.android.apps.walletnfcrel",
                     I18n.t("Googleウォレットが見つからない")); break;
             case "lens": launchPackage("com.google.ar.lens",
@@ -894,6 +895,34 @@ public class WatchService extends Service {
     }
 
 
+
+    /** App-side twin of KeyService.firePowerMenu (macro steps and
+     *  test execution run here): synthetic power-key long-press via
+     *  the shell service, falling back only on command errors. */
+    private void showPowerMenu() {
+        if (service == null) {
+            Toast.makeText(this, I18n.t("Shizukuに接続していない"),
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+        new Thread(() -> {
+            String[] cmds = {
+                "input keyevent --longpress 26",
+                "input keyevent --longpress KEYCODE_POWER",
+                "cmd input keyevent --longpress 26",
+            };
+            for (String cmd : cmds) {
+                String out = shellSync(cmd);
+                boolean bad = out == null || out.toLowerCase(java.util.Locale.US)
+                        .matches(".*(error|exception|unknown|usage|invalid).*");
+                diagLog("power_menu: " + cmd + " -> "
+                        + (out == null || out.isEmpty() ? "(no output)" : out)
+                        + (bad ? " [failed, trying next]" : ""));
+                if (!bad) return;
+            }
+            diagLog("power_menu: all routes failed");
+        }).start();
+    }
 
     private void launchPackage(String pkg, String missingMsg) {
         Intent i = getPackageManager().getLaunchIntentForPackage(pkg);

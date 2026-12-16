@@ -979,6 +979,13 @@ public class MainActivity extends Activity {
                 if (!catKey.equals(t[2])) continue;
                 groupCard.addView(buildTriggerRow(t[0], Config.triggerLabel(t[0])));
             }
+            if ("chord".equals(catKey)) {
+                groupCard.addView(label(
+                        I18n.t("おすすめ：電源＋音量＋に「電源メニューを表示」を割り当てると、")
+                        + I18n.t("電源長押しが小布等に取られている端末でも電源メニューを出せる。")
+                        + I18n.t("ただし電源キーの画面オン／オフや音量変化自体は止められない。"),
+                        12.5f, true));
+            }
             page.addView(groupCard);
         }
 
@@ -1685,6 +1692,25 @@ public class MainActivity extends Activity {
                 this::pickExcludedAppsDialog));
         page.addView(smartCard);
 
+        // ColorOS wallet hard disable (opt-in, default off)
+        LinearLayout walletCard = card();
+        walletCard.addView(sectionHeader(I18n.t("電源2回押しと中華ウォレット")));
+        walletCard.addView(label(
+                I18n.t("電源2回押し／3回押しにアクションを設定していると、発火と同時に")
+                + I18n.t("中華ウォレット（com.finshell.wallet）を強制終了して、")
+                + I18n.t("約2.5秒見張って再起動したらまた止めるよ。")
+                + I18n.t("ウォレットを開く割り当てのときは除去しない。"),
+                12.5f, true));
+        walletCard.addView(switchRow("disableCnWallet", false,
+                I18n.t("中華ウォレットを完全に無効化"),
+                I18n.t("ONにするとウォレットアプリ自体が使えなくなる")
+                + I18n.t("（NFC決済等に影響する可能性）。")
+                + I18n.t("サービスを止めても無効化は戻らないけど、")
+                + I18n.t("このトグルをOFFにすればいつでも戻せる。")
+                + I18n.t("ONの間はウォレットを開く割り当てでも開けない。")
+                + I18n.t("反映にはサービスの稼働が必要。")));
+        page.addView(walletCard);
+
         // Haptics & Timing
         LinearLayout card = card();
         card.addView(sectionHeader(I18n.t("触覚フィードバック・判定タイミング")));
@@ -2330,6 +2356,11 @@ public class MainActivity extends Activity {
             else if (v instanceof Number) ed.putInt(key, ((Number) v).intValue());
             else if (v instanceof String) ed.putString(key, (String) v);
         }
+        if (!values.has("disableCnWallet")) {
+            // Old exports predate the toggle; treat as off explicitly
+            // so a previously disabled wallet comes back.
+            ed.putBoolean("disableCnWallet", false);
+        }
         ed.apply();
         synchronized (appCacheLock) { appCache = null; }
         WatchService.push(this);
@@ -2346,6 +2377,9 @@ public class MainActivity extends Activity {
                     for (String key : new ArrayList<>(prefs.getAll().keySet())) {
                         if (!isRuntimeKey(key)) ed.remove(key);
                     }
+                    // Explicit false (not absent) so a wallet disabled
+                    // by the toggle is re-enabled on the next sync.
+                    ed.putBoolean("disableCnWallet", false);
                     ed.apply();
                     WatchService.push(this);
                     toast(I18n.t("初期状態に戻した"));

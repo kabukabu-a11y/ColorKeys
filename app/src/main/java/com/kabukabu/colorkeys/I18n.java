@@ -68,6 +68,7 @@ final class I18n {
         EN.put("同時押し アクションボタン＋音量−", "Chord: Action button + Volume -");
         EN.put("同時押し 音量＋＋カメラコントロール", "Chord: Volume + + Camera control");
         EN.put("同時押し 音量−＋カメラコントロール", "Chord: Volume - + Camera control");
+        EN.put("同時押し 電源＋音量＋", "Chord: Power + Volume +");
         EN.put("なし", "None");
         EN.put("かこって検索", "Circle to Search");
         EN.put("マナーモード切替（通常/バイブ/サイレント）", "Ringer mode cycle (normal/vibrate/silent)");
@@ -98,6 +99,7 @@ final class I18n {
         EN.put("Wi-Fi オン/オフ", "Wi-Fi on/off");
         EN.put("Bluetooth オン/オフ", "Bluetooth on/off");
         EN.put("画面ロック", "Lock screen");
+        EN.put("電源メニューを表示", "Show power menu");
         EN.put("指定アプリを開く", "Open specified app");
         EN.put("URL / ディープリンクを開く", "Open URL / deep link");
         EN.put("シェルコマンドを実行", "Run shell command");
@@ -141,6 +143,18 @@ final class I18n {
         EN.put("コントロールセンター（クイック設定）に「ColorKeys」タイルを追加すると、", "Add the \"ColorKeys\" tile to Control Center (Quick Settings) to cycle running → paused → stopped from the notification shade with one tap. ");
         EN.put("通知シェードからワンタップで稼働→一時停止→停止と切り替えられるよ。", "");
         EN.put("明るさのアクションは自動明るさOFFのときだけ効くよ。", "Brightness actions only work when auto-brightness is off.");
+        EN.put("電源2回押しと中華ウォレット", "Power double press & ColorOS wallet");
+        EN.put("電源2回押し／3回押しにアクションを設定していると、発火と同時に", "When an action is assigned to power double/triple press, the ColorOS wallet ");
+        EN.put("中華ウォレット（com.finshell.wallet）を強制終了して、", "(com.finshell.wallet) is force-stopped the moment it fires, ");
+        EN.put("約2.5秒見張って再起動したらまた止めるよ。", "then watched for about 2.5 s and stopped again if it relaunches. ");
+        EN.put("ウォレットを開く割り当てのときは除去しない。", "Assignments that open a wallet are exempt.");
+        EN.put("中華ウォレットを完全に無効化", "Fully disable the ColorOS wallet");
+        EN.put("ONにするとウォレットアプリ自体が使えなくなる", "Turning this on makes the wallet app itself unusable ");
+        EN.put("（NFC決済等に影響する可能性）。", "(may affect NFC payments etc.). ");
+        EN.put("サービスを止めても無効化は戻らないけど、", "Stopping the service does not undo it, but ");
+        EN.put("このトグルをOFFにすればいつでも戻せる。", "turning this toggle off restores it at any time. ");
+        EN.put("ONの間はウォレットを開く割り当てでも開けない。", "While on, even wallet-opening assignments cannot open it. ");
+        EN.put("反映にはサービスの稼働が必要。", "The service must be running for this to apply.");
         EN.put("有効なショートカットはまだないよ。トリガータブで割り当ててね。", "No active shortcuts yet. Assign some in the Triggers tab.");
         EN.put("指定アプリ（未選択）", "Specified app (not selected)");
         EN.put("アプリ：", "App: ");
@@ -154,6 +168,9 @@ final class I18n {
         EN.put("電源ボタン", "Power button");
         EN.put("音量ボタン（長押し・2回押し）", "Volume buttons (long/double press)");
         EN.put("同時押し（2つ目を押した時点で発火）", "Chords (fire when the second key goes down)");
+        EN.put("おすすめ：電源＋音量＋に「電源メニューを表示」を割り当てると、", "Recommended: assign \"Show power menu\" to Power + Volume + ");
+        EN.put("電源長押しが小布等に取られている端末でも電源メニューを出せる。", "to get the power menu even where long-press power is taken by the assistant. ");
+        EN.put("ただし電源キーの画面オン／オフや音量変化自体は止められない。", "The power key's screen on/off and the volume change themselves cannot be stopped.");
         EN.put("ハードキー学習（コード自動取得）", "Hardware key learning (auto-detect codes)");
         EN.put("機種によってボタンコードが異なる場合、「学習」を押してから実機ボタンを1回押すと自動登録される。", "If your device uses different button codes, tap Learn and press the physical button once to register it automatically.");
         EN.put("アクションボタン（Snap Key）を学習", "Learn action button (Snap Key)");

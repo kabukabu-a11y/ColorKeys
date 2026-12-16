@@ -65,6 +65,7 @@ final class Config {
         {"chord_snap_vol_down", "同時押し アクションボタン＋音量−", "chord"},
         {"chord_vol_up_camera", "同時押し 音量＋＋カメラコントロール", "chord"},
         {"chord_vol_down_camera", "同時押し 音量−＋カメラコントロール", "chord"},
+        {"chord_power_vol_up", "同時押し 電源＋音量＋", "chord"},
     };
 
     static final String[][] ACTIONS = {
@@ -99,6 +100,7 @@ final class Config {
         {"wifi_toggle", "Wi-Fi オン/オフ"},
         {"bluetooth_toggle", "Bluetooth オン/オフ"},
         {"lock", "画面ロック"},
+        {"power_menu", "電源メニューを表示"},
         {"app", "指定アプリを開く"},
         {"url", "URL / ディープリンクを開く"},
         {"shell_cmd", "シェルコマンドを実行"},
@@ -399,6 +401,7 @@ final class Config {
             case "mediaTargetLabel": return v instanceof String ? v : null;
             case "contextTimeStartMin":
             case "contextTimeEndMin": return clampNum(v, 0, 1439);
+            case "disableCnWallet":
             case "keepAwakeOn": return v instanceof Boolean ? v : null;
             case "keepAwakeOrigTimeout": return clampNum(v, 0, Integer.MAX_VALUE);
             case "appOverrides": return sanitizeOverrides(v, true);
@@ -493,6 +496,14 @@ final class Config {
             o.put("doubleMs", p.getInt("doubleMs", 350));
             o.put("navDoubleMs", p.getInt("navDoubleMs", 350));
             o.put("pausedAll", p.getBoolean("pausedAll", false));
+            // Tri-state: only send a value once the user has touched
+            // the toggle, so a fresh install never enables/disables
+            // the ColorOS wallet package on its own.
+            if (p.contains("disableCnWallet")) {
+                o.put("disableCnWallet", p.getBoolean("disableCnWallet", false));
+            } else {
+                o.put("disableCnWallet", JSONObject.NULL);
+            }
             I18n.init(c);
             o.put("english", I18n.isEnglish());
             o.put("cooldownMs", p.getInt("cooldownMs", 0));
