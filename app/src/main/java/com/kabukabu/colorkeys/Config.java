@@ -525,6 +525,28 @@ final class Config {
                 macros.put(t[0], arr);
             }
             o.put("macros", macros);
+            // Per-trigger target package for app / app_split /
+            // app_freeform, so the shell side can tell a wallet target
+            // apart and re-front the intended app if the ColorOS
+            // wallet races in front of it (power double/triple press).
+            JSONObject appPkgs = new JSONObject();
+            JSONObject appComponents = new JSONObject();
+            for (String[] t : TRIGGERS) {
+                if (!enabled(c, t[0])) continue;
+                String pkg = appPkg(c, t[0]);
+                if (pkg.isEmpty()) continue;
+                appPkgs.put(t[0], pkg);
+                try {
+                    android.content.Intent li = c.getPackageManager()
+                            .getLaunchIntentForPackage(pkg);
+                    if (li != null && li.getComponent() != null) {
+                        appComponents.put(t[0],
+                                li.getComponent().flattenToString());
+                    }
+                } catch (Exception ignored) {}
+            }
+            o.put("appPkgs", appPkgs);
+            o.put("appComponents", appComponents);
             return o.toString();
         } catch (Exception e) {
             return "{}";

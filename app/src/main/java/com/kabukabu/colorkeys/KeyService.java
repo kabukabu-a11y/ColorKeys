@@ -80,6 +80,15 @@ public class KeyService extends IKeyService.Stub {
     private volatile JSONObject appOverrides = new JSONObject();
     private volatile JSONObject contextOverrides = new JSONObject();
     private volatile JSONObject macros = new JSONObject();
+    private volatile JSONObject appPkgs = new JSONObject();
+    private volatile JSONObject appComponents = new JSONObject();
+    // Wallet state captured at the first power press of a sequence, so
+    // the wallet guard can tell "already running before the press" from
+    // "started by this double press" (by guard start the wallet the
+    // press launched is already running and looks pre-existing).
+    private volatile long walletSnapAt = 0;
+    private volatile boolean walletSnapRunning = false;
+    private volatile String walletSnapFg = "";
     private volatile int timeStartMin = 22 * 60;
     private volatile int timeEndMin = 7 * 60;
     private final Map<String, Long> lastFiredAt = new HashMap<>();
@@ -279,6 +288,10 @@ public class KeyService extends IKeyService.Stub {
                 contextOverrides = o.getJSONObject("contextOverrides");
             }
             if (o.has("macros")) macros = o.getJSONObject("macros");
+            if (o.has("appPkgs")) appPkgs = o.getJSONObject("appPkgs");
+            if (o.has("appComponents")) {
+                appComponents = o.getJSONObject("appComponents");
+            }
             timeStartMin = clamp(o.optInt("timeStartMin", timeStartMin), 0, 1439);
             timeEndMin = clamp(o.optInt("timeEndMin", timeEndMin), 0, 1439);
             fwdRetryAt = 0;
@@ -1583,12 +1596,21 @@ public class KeyService extends IKeyService.Stub {
 
     /** True when the trigger's macro contains this action. */
     private boolean macroContains(String triggerId, String action) {
-        JSONArray steps = macros.optJSONArray(triggerId);
-        if (steps == null) return false;
-        for (int i = 0; i < steps.length(); i++) {
-            if (action.equals(steps.optString(i, ""))) return true;
+        for (String step : macroSteps(triggerId)) {
+            if (action.equals(step)) return true;
         }
         return false;
+    }
+
+    private java.util.List<String> macroSteps(String triggerId) {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        JSONArray steps = macros.optJSONArray(triggerId);
+        if (steps != null) {
+            for (int i = 0; i < steps.length(); i++) {
+                out.add(steps.optString(i, ""));
+            }
+        }
+        return out;
     }
 
     /** True when the trigger's default or any override is this action
@@ -1788,6 +1810,7 @@ public class KeyService extends IKeyService.Stub {
             boolean firePowerDoubleNow = false;
             boolean fireSingleNow = false;
             boolean fireTripleNow = false;
+            boolean snapshotWallet = false;
             boolean hasDouble = assigned(prefix + "_double");
             boolean hasTriple = assigned(prefix + "_triple");
             boolean hasLong = assigned(prefix + "_long");
@@ -1835,6 +1858,12 @@ public class KeyService extends IKeyService.Stub {
                     st.secondPress = false;
                     st.thirdPress = false;
                     st.firstDownAt = now;
+                    // First press of a possible double/triple: record
+                    // the wallet state now, before the second press
+                    // can launch it (see walletSnap* fields).
+                    if ("power".equals(prefix) && (hasDouble || hasTriple)) {
+                        snapshotWallet = true;
+                    }
                     // Nothing to tell apart (no double/triple/long
                     // assigned): fire on DOWN instead of waiting for
                     // the release.
@@ -1847,6 +1876,7 @@ public class KeyService extends IKeyService.Stub {
             }
             long pressAt;
             synchronized (st) { pressAt = st.firstDownAt != 0 ? st.firstDownAt : now; }
+            if (snapshotWallet) snapshotWalletState(now);
             if (fireTripleNow) fireTrigger(prefix + "_triple", pressAt);
             if (firePowerDoubleNow) fireTrigger("power_double", pressAt);
             if (fireSingleNow) fireTrigger(prefix + "_single", pressAt);
@@ -2384,12 +2414,8 @@ public class KeyService extends IKeyService.Stub {
             // guard runs on its own thread, so it never delays launch.
             long dispatchStart = SystemClock.elapsedRealtime();
             notifyApp(triggerId, action, true);
-            if ("power_double".equals(triggerId)
-                    || "power_triple".equals(triggerId)) {
-                if ("power_triple".equals(triggerId)) {
-                    log("power_triple camera: wallet guard on");
-                }
-                startWalletGuard();
+            if (isPowerMulti(triggerId)) {
+                startWalletGuard(triggerId, action, pressAt);
             }
             long launchStart = SystemClock.elapsedRealtime();
             launchCamera();
@@ -2405,12 +2431,14 @@ public class KeyService extends IKeyService.Stub {
                             ? cameraComponent.flattenToShortString() : "(implicit)"));
             return;
         }
-        if ("macro".equals(action)
-                && ("power_double".equals(triggerId)
-                        || "power_triple".equals(triggerId))
-                && macroContains(triggerId, "camera")) {
-            // Macro steps run app-side; still guard the wallet race.
-            startWalletGuard();
+        // Any action fired by power double/triple races ColorOS's own
+        // wallet path (the secure-settings suppression does not stop
+        // it), not just camera: app launches used to end with the
+        // wallet on top. Guard before dispatch so polling is already
+        // running when the app side launches the intended target.
+        // startWalletGuard itself skips wallet-intended actions.
+        if (isPowerMulti(triggerId)) {
+            startWalletGuard(triggerId, action, pressAt);
         }
         boolean handled = false;
         if ("cts".equals(action)) handled = fireCts();
@@ -2620,16 +2648,156 @@ public class KeyService extends IKeyService.Stub {
         return false;
     }
 
-    /** power_double -> camera: ColorOS's quick-service path may still open
-     *  a wallet. Watch for ~1.5 s and only act on a wallet that this
-     *  double press brought up: one in front (force-stop + camera back to
-     *  front) or a wallet process that was not running before. A wallet
-     *  idling in the background (cards, NFC) is no longer force-stopped
-     *  on every double press. One thread, cheap checks. */
-    private void startWalletGuard() {
-        final int gen = walletGuardGen.incrementAndGet();
+    private static boolean isPowerMulti(String triggerId) {
+        return "power_double".equals(triggerId)
+                || "power_triple".equals(triggerId);
+    }
+
+    /** Record wallet running/foreground state at the first power press
+     *  of a sequence (async: the press path must not wait on it; the
+     *  second press is normally far enough away for this to land). */
+    private void snapshotWalletState(final long pressAt) {
         Thread t = new Thread(() -> {
-            boolean wasRunning = processRunning(WALLET_PKG);
+            boolean running = processRunning(WALLET_PKG);
+            String fg = foregroundPackage();
+            synchronized (walletGuardGen) {
+                if (pressAt < walletSnapAt) return; // newer snapshot won
+                walletSnapRunning = running;
+                walletSnapFg = fg;
+                walletSnapAt = pressAt;
+            }
+        }, "ck-wallet-snap");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /** True when this action itself intends to open a wallet: the
+     *  Google Wallet action, an app launch targeting a wallet package,
+     *  or a macro containing either. Those must not be guarded. */
+    private boolean walletIntended(String triggerId, String action) {
+        if ("wallet".equals(action)) return true;
+        if (isAppLaunch(action)) {
+            return isWalletPkg(appPkgs.optString(triggerId, ""));
+        }
+        if ("macro".equals(action)) {
+            for (String step : macroSteps(triggerId)) {
+                if ("wallet".equals(step)) return true;
+                if (isAppLaunch(step)
+                        && isWalletPkg(appPkgs.optString(triggerId, ""))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean isAppLaunch(String action) {
+        return "app".equals(action) || "app_split".equals(action)
+                || "app_freeform".equals(action);
+    }
+
+    /** What to bring back to front after force-stopping a raced wallet:
+     *  "camera", an app package (with windowing mode), or null when the
+     *  action has no foreground target (force-stop only). For a macro
+     *  the last camera/app step wins -- that is the final intended
+     *  foreground. Returns {kind, pkg, mode, component}. */
+    private String[] walletRestoreTarget(String triggerId, String action) {
+        if ("camera".equals(action)) {
+            return new String[]{"camera", "", "0", ""};
+        }
+        if (isAppLaunch(action)) {
+            String pkg = appPkgs.optString(triggerId, "");
+            if (!pkg.matches("[A-Za-z0-9._]+")) return null;
+            int mode = "app_split".equals(action) ? 3
+                    : "app_freeform".equals(action) ? 5 : 0;
+            String comp = appComponents.optString(triggerId, "");
+            if (!comp.matches("[A-Za-z0-9._$/]+")) comp = "";
+            return new String[]{"app", pkg, String.valueOf(mode), comp};
+        }
+        if ("macro".equals(action)) {
+            String[] target = null;
+            for (String step : macroSteps(triggerId)) {
+                if ("macro".equals(step)) continue; // no nested macros
+                String[] t = walletRestoreTarget(triggerId, step);
+                if (t != null) target = t;
+            }
+            return target;
+        }
+        return null;
+    }
+
+    private void restoreAfterWallet(String[] target, String triggerId,
+                                      String action) {
+        if (target == null) {
+            log("wallet guard: no restore target for " + triggerId
+                    + " -> " + action + " (force-stop only)");
+            return;
+        }
+        if ("camera".equals(target[0])) {
+            log("wallet guard: camera back to front");
+            launchCamera();
+            return;
+        }
+        int mode = Integer.parseInt(target[2]);
+        // Same launch shape the app side uses: explicit launcher
+        // component when known, package-restricted intent otherwise.
+        String where = target[3].isEmpty()
+                ? " -p " + target[1]
+                : " -n '" + target[3] + "'";
+        String base = "am start"
+                + " -a android.intent.action.MAIN"
+                + " -c android.intent.category.LAUNCHER"
+                + where + " -f 0x10200000";
+        String cmd = mode == 0 ? base
+                : "am start --windowing-mode " + mode
+                        + (mode == 3 ? " --activity-launch-adjacent" : "")
+                        + base.substring("am start".length());
+        String out = shell(cmd);
+        boolean bad = out == null || out.contains("Error")
+                || out.contains("Exception") || out.contains("Unknown option");
+        log("wallet guard: re-front " + target[1]
+                + (mode != 0 ? " windowing-mode=" + mode : "")
+                + (bad ? " failed (" + out + "), retrying plain" : ""));
+        if (bad && mode != 0) shell(base);
+    }
+
+    /** power double/triple -> any action: ColorOS's quick-service path
+     *  may still open a wallet on top of whatever the action launched
+     *  (the secure-settings suppression does not stop that path, and
+     *  turning the wallet's own double-press setting off makes the
+     *  second press just turn the screen off). Watch for ~1.5 s and
+     *  only act on a wallet that this press brought up: one in front
+     *  (force-stop + intended target back to front) or a wallet
+     *  process that was not running at the first press. A wallet
+     *  idling in the background (cards, NFC) is not force-stopped.
+     *  Wallet-intended actions are not guarded. One thread, cheap
+     *  checks; never delays the action itself. */
+    private void startWalletGuard(String triggerId, String action,
+                                    long pressAt) {
+        if (walletIntended(triggerId, action)) {
+            log("wallet guard skipped (wallet-intended) trigger=" + triggerId
+                    + " action=" + action);
+            return;
+        }
+        final String[] target = walletRestoreTarget(triggerId, action);
+        final int gen = walletGuardGen.incrementAndGet();
+        log("wallet guard start trigger=" + triggerId + " action=" + action
+                + " restore=" + (target == null ? "none"
+                        : "camera".equals(target[0]) ? "camera"
+                        : target[1] + " mode=" + target[2]));
+        Thread t = new Thread(() -> {
+            // Prefer the first-press snapshot: by now a wallet this
+            // press launched is already running and would look
+            // pre-existing. Fall back to a fresh check when no
+            // snapshot matches this press sequence.
+            boolean snap = walletSnapAt != 0
+                    && Math.abs(walletSnapAt - pressAt) <= 1000;
+            boolean wasRunning = snap ? walletSnapRunning
+                    : processRunning(WALLET_PKG);
+            if (snap) {
+                log("wallet guard: first-press snapshot running=" + wasRunning
+                        + " fg=" + walletSnapFg);
+            }
             boolean killed = false;
             long end = SystemClock.elapsedRealtime() + 1500;
             int round = 0;
@@ -2637,14 +2805,17 @@ public class KeyService extends IKeyService.Stub {
                     && SystemClock.elapsedRealtime() < end) {
                 String fg = foregroundPackage();
                 if (!fg.isEmpty() && isWalletPkg(fg)) {
-                    log("wallet raced to foreground (" + fg
-                            + "); force-stop + camera to front");
+                    log("wallet raced to foreground (" + fg + ") trigger="
+                            + triggerId + " action=" + action
+                            + "; force-stop + restore");
                     if (fg.matches("[A-Za-z0-9._]+")) shell("am force-stop " + fg);
-                    launchCamera();
+                    restoreAfterWallet(target, triggerId, action);
                     killed = true;
                 } else if (!wasRunning && !killed && round % 4 == 0
                         && processRunning(WALLET_PKG)) {
-                    log("wallet process started by the double press; force-stop");
+                    log("wallet process started by the press trigger="
+                            + triggerId + " action=" + action
+                            + "; force-stop");
                     shell("am force-stop " + WALLET_PKG);
                     killed = true;
                 }

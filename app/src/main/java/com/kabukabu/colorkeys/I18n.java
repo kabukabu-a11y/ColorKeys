@@ -133,8 +133,11 @@ final class I18n {
         EN.put("診断タブの「camera button grab」が不可／失敗のときは、", "If \"camera button grab\" in the Diagnostics tab shows unavailable/failed, ");
         EN.put("カメラアプリの設定でクイックボタンをOFFにしてね。", "turn the Quick Button off in the camera app settings. ");
         EN.put("排他取得中はカメラアプリ側のシャッター／ズームも効かなくなるよ。", "While grabbed, the camera app's own shutter/zoom also stop working. ");
-        EN.put("電源2回押しでウォレットが出る場合は、ウォレットアプリの", "If the wallet still appears on power double press, turning off ");
-        EN.put("「双击电源键打开刷卡（電源2回押しで開く）」をOFFにすると確実だよ。", "\"双击电源键打开刷卡\" (open on power double press) in the wallet app is the reliable fix.");
+        EN.put("電源2回押し／3回押しにアクションを設定しているときは、", "When an action is assigned to power double/triple press, keep ");
+        EN.put("ウォレットアプリの「双击电源键打开刷卡（電源2回押しで開く）」は", "\"双击电源键打开刷卡\" (open on power double press) in the wallet app ");
+        EN.put("ONのままにしてね（OFFにすると2回目で画面オフになるよ）。", "turned ON (turning it off makes the second press just turn the screen off). ");
+        EN.put("割り当てたアクションの上にウォレットが出たら、ColorKeys側で", "If the wallet appears over your assigned action, ColorKeys closes it ");
+        EN.put("閉じて元の起動先を前に戻すよ。", "and brings the intended target back to the front.");
         EN.put("コントロールセンター（クイック設定）に「ColorKeys」タイルを追加すると、", "Add the \"ColorKeys\" tile to Control Center (Quick Settings) to cycle running → paused → stopped from the notification shade with one tap. ");
         EN.put("通知シェードからワンタップで稼働→一時停止→停止と切り替えられるよ。", "");
         EN.put("明るさのアクションは自動明るさOFFのときだけ効くよ。", "Brightness actions only work when auto-brightness is off.");
