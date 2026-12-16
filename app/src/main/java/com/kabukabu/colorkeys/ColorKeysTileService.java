@@ -16,6 +16,7 @@ public class ColorKeysTileService extends TileService {
     @Override
     public void onStartListening() {
         super.onStartListening();
+        I18n.init(this);
         listening = true;
         syncTile();
     }
@@ -39,6 +40,7 @@ public class ColorKeysTileService extends TileService {
     @Override
     public void onClick() {
         super.onClick();
+        I18n.init(this);
         // 3-state cycle: running -> paused (service kept, triggers
         // suppressed) -> stopped -> running.
         boolean paused = Config.prefs(this).getBoolean("pausedAll", false);
@@ -63,8 +65,8 @@ public class ColorKeysTileService extends TileService {
         boolean paused = on && Config.prefs(this).getBoolean("pausedAll", false);
         tile.setState(on ? Tile.STATE_ACTIVE : Tile.STATE_INACTIVE);
         if (Build.VERSION.SDK_INT >= 29) {
-            tile.setSubtitle(paused ? "一時停止中"
-                    : on ? WatchService.message : "停止中");
+            tile.setSubtitle(paused ? I18n.t("一時停止中")
+                    : on ? I18n.t(WatchService.message) : I18n.t("停止中"));
         }
         try { tile.updateTile(); } catch (RuntimeException ignored) {}
     }

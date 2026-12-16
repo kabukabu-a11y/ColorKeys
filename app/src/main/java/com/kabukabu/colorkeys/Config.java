@@ -114,7 +114,7 @@ final class Config {
     };
 
     static String actionLabel(String id) {
-        for (String[] a : ACTIONS) if (a[0].equals(id)) return a[1];
+        for (String[] a : ACTIONS) if (a[0].equals(id)) return I18n.t(a[1]);
         return id;
     }
 
@@ -300,7 +300,9 @@ final class Config {
             case "pausedAll":
             case "screenOffKeys": return v instanceof Boolean ? v : null;
             case "customAppPkg":
-            case "customAppLabel":
+            case "customAppLabel": return v instanceof String ? v : null;
+            case "language":
+                return ("system".equals(v) || "ja".equals(v) || "en".equals(v)) ? v : null;
             case "mediaTargetPkg":
             case "mediaTargetLabel": return v instanceof String ? v : null;
             case "appOverrides": return sanitizeOverrides(v, true);
@@ -346,8 +348,19 @@ final class Config {
     }
 
     static String triggerLabel(String trigger) {
-        for (String[] t : TRIGGERS) if (t[0].equals(trigger)) return t[1];
+        for (String[] t : TRIGGERS) if (t[0].equals(trigger)) return I18n.t(t[1]);
         return trigger;
+    }
+
+    static String contextLabel(String context) {
+        for (String[] t : CONTEXTS) if (t[0].equals(context)) return I18n.t(t[1]);
+        return context;
+    }
+
+    static String[] hapticStyleLabels() {
+        String[] out = new String[HAPTIC_STYLES.length];
+        for (int i = 0; i < HAPTIC_STYLES.length; i++) out[i] = I18n.t(HAPTIC_STYLES[i]);
+        return out;
     }
 
     private static JSONObject stripDisabled(Context c, String prefKey) {
@@ -383,6 +396,8 @@ final class Config {
             o.put("doubleMs", p.getInt("doubleMs", 350));
             o.put("navDoubleMs", p.getInt("navDoubleMs", 350));
             o.put("pausedAll", p.getBoolean("pausedAll", false));
+            I18n.init(c);
+            o.put("english", I18n.isEnglish());
             o.put("cooldownMs", p.getInt("cooldownMs", 0));
             o.put("screenOffKeys", p.getBoolean("screenOffKeys", true));
             try {

@@ -165,7 +165,7 @@ public class KeyService extends IKeyService.Stub {
     // Android with a key that never came back up, e.g. power -> long press)
     private final Map<String, Map<Integer, Long>> heldKeys =
             new ConcurrentHashMap<>();
-    private volatile String cameraGrabState = "未判定";
+    private volatile String cameraGrabState = I18n.t("未判定");
     private volatile boolean cameraGrabbed = false;
     private volatile String grabbedPath = null;
     private volatile String grabWaitPath = null;
@@ -224,8 +224,8 @@ public class KeyService extends IKeyService.Stub {
     private final Map<String, Boolean> openFailLogged = new ConcurrentHashMap<>();
 
     private final ArrayDeque<String> diag = new ArrayDeque<>();
-    private volatile String lastCts = "未実行";
-    private volatile String devicesInfo = "未検出";
+    private volatile String lastCts = I18n.t("未実行");
+    private volatile String devicesInfo = I18n.t("未検出");
     private volatile long lastSnapInputAt = 0;
 
     public KeyService() {
@@ -255,6 +255,7 @@ public class KeyService extends IKeyService.Stub {
             doubleMs = clamp(o.optInt("doubleMs", doubleMs), 200, 600);
             navDoubleMs = clamp(o.optInt("navDoubleMs", navDoubleMs), 200, 800);
             pausedAll = o.optBoolean("pausedAll", pausedAll);
+            I18n.setEnglish(o.optBoolean("english", I18n.isEnglish()));
             cooldownMs = clamp(o.optInt("cooldownMs", cooldownMs), 0, 1500);
             screenOffKeys = o.optBoolean("screenOffKeys", screenOffKeys);
             if (o.has("excludedPkgs")) {
@@ -307,8 +308,8 @@ public class KeyService extends IKeyService.Stub {
           .append(" keyguardLocked=").append(keyguardLocked)
           .append(" paused=").append(pausedAll)
           .append(" navDoubleMs=").append(navDoubleMs).append('\n');
-        sb.append("devices:\n").append(devicesInfo).append('\n');
-        sb.append("かこって検索: ").append(lastCts).append('\n');
+        sb.append("devices:\n").append(I18n.t(devicesInfo)).append('\n');
+        sb.append(I18n.t("かこって検索: ")).append(I18n.t(lastCts)).append('\n');
         sb.append("codes: snap=").append(codeSnap)
           .append(" camera=").append(codeCamera).append('\n');
         sb.append("power_double system gesture: ")
@@ -320,7 +321,7 @@ public class KeyService extends IKeyService.Stub {
           .append(" target=")
           .append(getSecure("double_tap_power_button_gesture"))
           .append('\n');
-        sb.append("camera button grab: ").append(cameraGrabState).append('\n');
+        sb.append("camera button grab: ").append(I18n.t(cameraGrabState)).append('\n');
         sb.append("camera launch: ")
           .append(cameraComponent != null
                   ? cameraComponent.flattenToShortString() : "(implicit)")
@@ -362,7 +363,7 @@ public class KeyService extends IKeyService.Stub {
     @Override public void learn(String target) {
         learnTarget = target;
         learnArmedAt = SystemClock.elapsedRealtime();
-        log("learn armed: " + target + " (次のキー押下を記録)");
+        log("learn armed: " + target + I18n.t(" (次のキー押下を記録)"));
     }
 
     @Override public boolean triggerCts() { return fireCts(); }
@@ -493,7 +494,7 @@ public class KeyService extends IKeyService.Stub {
             String line = deviceLines.get("/dev/input/event" + i);
             if (line != null) info.append(line).append('\n');
         }
-        devicesInfo = info.length() == 0 ? "入力デバイスなし" : info.toString().trim();
+        devicesInfo = info.length() == 0 ? I18n.t("入力デバイスなし") : info.toString().trim();
     }
 
     private int[] queryAbsMax(String path) {
@@ -627,7 +628,7 @@ public class KeyService extends IKeyService.Stub {
                 // Our own uinput forwarding device: reading it would
                 // re-trigger on every forwarded power/volume press.
                 skippedOwn = true;
-                deviceLines.put(path, path + " (ColorKeys転送デバイス・読まない)");
+                deviceLines.put(path, path + I18n.t(" (ColorKeys転送デバイス・読まない)"));
                 updateDevicesInfo();
                 return;
             }
@@ -903,13 +904,13 @@ public class KeyService extends IKeyService.Stub {
             // re-grabbing on wake is instant; dropped when unassigned.
             if (!assignedCam || !alive) stopForwarder();
             cameraGrabState = assignedCam
-                    ? "画面OFF中は解放（画面ONで排他取得）"
-                    : "未取得（カメラトリガー未割当）";
+                    ? I18n.t("画面OFF中は解放（画面ONで排他取得）")
+                    : I18n.t("未取得（カメラトリガー未割当）");
             return;
         }
         if (candidate == null) {
-            cameraGrabState = "対象デバイス未検出（code=" + codeCamera
-                    + "、ボタン押下の観測待ち）";
+            cameraGrabState = I18n.t("対象デバイス未検出（code=") + codeCamera
+                    + I18n.t("、ボタン押下の観測待ち）");
             return;
         }
         boolean shared = candidateKeys.contains(KEY_POWER)
@@ -919,9 +920,9 @@ public class KeyService extends IKeyService.Stub {
                 || candidateKeys.contains(102);
         if (cameraGrabbed && candidate.equals(grabbedPath)) {
             if (!shared || forwarderAlive(candidate)) {
-                cameraGrabState = "排他取得中 " + candidate
-                        + (shared ? "（他キーはuinput転送、"
-                                + "Spruce 720-728は遮断）" : "")
+                cameraGrabState = I18n.t("排他取得中 ") + candidate
+                        + (shared ? I18n.t("（他キーはuinput転送、")
+                                + I18n.t("Spruce 720-728は遮断）") : "")
                         + " keys=" + sortedKeys(candidateKeys);
                 return;
             }
@@ -933,14 +934,14 @@ public class KeyService extends IKeyService.Stub {
         Set<String> types = deviceEvTypes.get(candidate);
         if (shared && types != null
                 && (types.contains("SW") || types.contains("REL"))) {
-            cameraGrabState = "不可: " + candidate + " はスイッチ等も載っていて"
-                    + "転送できない（カメラアプリの設定でクイックボタンをOFFにして）";
+            cameraGrabState = I18n.t("不可: ") + candidate + I18n.t(" はスイッチ等も載っていて")
+                    + I18n.t("転送できない（カメラアプリの設定でクイックボタンをOFFにして）");
             log("camera grab skipped: " + candidate + " also has " + types);
             return;
         }
         if (isHeld(candidate)) {
             grabWaitPath = candidate;
-            cameraGrabState = "待機中（キーが離されたら排他取得）";
+            cameraGrabState = I18n.t("待機中（キーが離されたら排他取得）");
             return;
         }
         if (shared) {
@@ -949,17 +950,17 @@ public class KeyService extends IKeyService.Stub {
             if (err != null) {
                 // don't respawn the tool every 30 s when it cannot work
                 fwdRetryAt = SystemClock.elapsedRealtime() + 120000;
-                cameraGrabState = "不可: " + candidate
-                        + " は電源/音量等と共用で、uinput転送デバイスを"
-                        + "作れなかった: " + err
-                        + "（カメラアプリの設定でクイックボタンをOFFにして）";
+                cameraGrabState = I18n.t("不可: ") + candidate
+                        + I18n.t(" は電源/音量等と共用で、uinput転送デバイスを")
+                        + I18n.t("作れなかった: ") + err
+                        + I18n.t("（カメラアプリの設定でクイックボタンをOFFにして）");
                 log("camera grab skipped (shared, no uinput): " + err);
                 return;
             }
             // a key may have gone down while the forwarder started
             if (isHeld(candidate)) {
                 grabWaitPath = candidate;
-                cameraGrabState = "待機中（キーが離されたら排他取得）";
+                cameraGrabState = I18n.t("待機中（キーが離されたら排他取得）");
                 return;
             }
         } else {
@@ -968,14 +969,14 @@ public class KeyService extends IKeyService.Stub {
         grabWaitPath = null;
         String err = grabDeviceLocked(candidate, shared);
         if (err == null) {
-            cameraGrabState = "排他取得中 " + candidate
-                    + (shared ? "（他キーはuinput転送、"
-                            + "Spruce 720-728は遮断）" : "")
+            cameraGrabState = I18n.t("排他取得中 ") + candidate
+                    + (shared ? I18n.t("（他キーはuinput転送、")
+                            + I18n.t("Spruce 720-728は遮断）") : "")
                     + " keys=" + sortedKeys(candidateKeys);
             log("camera button grabbed " + candidate
                     + (shared ? " with uinput forwarding" : ""));
         } else {
-            cameraGrabState = "失敗 " + candidate + ": " + err;
+            cameraGrabState = I18n.t("失敗 ") + candidate + ": " + err;
             log("camera grab failed " + candidate + ": " + err);
         }
     }
@@ -1189,7 +1190,7 @@ public class KeyService extends IKeyService.Stub {
                 String why = p.isAlive() ? "timeout" : "exit=" + p.exitValue();
                 p.destroy();
                 fwdName = null;
-                return "uinputツールで仮想デバイスを作れなかった（" + why + "）";
+                return I18n.t("uinputツールで仮想デバイスを作れなかった（") + why + "）";
             }
             fwdEventPath = evPath;
             // let InputReader open the new node before anything is sent
@@ -2472,7 +2473,7 @@ public class KeyService extends IKeyService.Stub {
             return Boolean.TRUE.equals(r);
         } catch (Exception e) {
             Throwable cause = e.getCause() != null ? e.getCause() : e;
-            lastCts = "失敗: " + cause;
+            lastCts = I18n.t("失敗: ") + cause;
             log("showSession failed: " + cause);
             return false;
         }
@@ -2484,7 +2485,7 @@ public class KeyService extends IKeyService.Stub {
         args.putInt("omni.entry_point", 1);
         args.putBoolean("micts_trigger", true);
         boolean ok = showSession(args, 7);
-        lastCts = ok ? "成功 " + new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date())
+        lastCts = ok ? I18n.t("成功 ") + new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date())
                 : lastCts;
         log("cts -> " + ok);
         return ok;

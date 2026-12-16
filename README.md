@@ -1,5 +1,20 @@
 # ColorKeys
 
+A Shizuku app for ColorOS that remaps hardware buttons and the navigation
+bar: nav bar long/double press, power (single/double/triple/long press),
+action button (Snap Key), camera control (Quick Button, including slide
+and half press), volume keys, and key chords can each be assigned actions
+such as Circle to Search, Gemini, camera, flashlight, screen recording,
+Wi-Fi/Bluetooth toggles, shell commands, and more. Assignments can also
+change per app and per context (landscape / screen off / charging).
+The UI is available in Japanese and English (Settings → Language).
+
+> **Note:** This is a pre-release and may contain many bugs.
+> Tested on the OPPO Find X9 Ultra; it may not work on other devices.
+> Camera-control features (slide, half press, exclusive grab) may not
+> fully work. Shizuku is required; allowing auto-start and exempting the
+> app from battery optimization in ColorOS settings is recommended.
+
 ColorOS向けのShizukuアプリ。ナビバー長押し・2回押し、電源（1回/2回/3回/長押し）、
 アクションボタン（Snap Key、1回/2回/3回/長押し）、
 カメラコントロール（Quick Button、1回/2回/長押し・スライド上下・半押し）、
@@ -88,6 +103,9 @@ ColorOS向けのShizukuアプリ。ナビバー長押し・2回押し、電源�
   同時押し判定の同期、shellプロセスの後始末、Wi-Fi/Bluetooth切替の
   失敗表示、アプリ一覧キャッシュの同期、スライダーの保存タイミング等）。
   機能・既定動作の変更なし。
+- v0.4.2: 設定タブにGitHub Issue（バグ報告・要望）とスターへのリンクを追加。
+  英語対応（設定タブの言語設定：システムに従う／日本語／English、
+  既定はシステムに従う。システムが日本語以外なら英語表示）。
 
 ## クレジット / ライセンス
 

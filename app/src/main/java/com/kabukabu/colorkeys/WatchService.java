@@ -59,7 +59,7 @@ public class WatchService extends Service {
     static volatile IKeyService service;
     static volatile boolean running = false;
     static volatile boolean waiting = false;
-    static volatile String message = "停止中";
+    static volatile String message = I18n.t("停止中");
     static volatile String lastTrigger = "";
 
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -117,7 +117,7 @@ public class WatchService extends Service {
         if (!waitingForShizuku) return;
         waitingForShizuku = false;
         if (!shizukuUpQuiet()) {
-            message = "Shizukuが起動していない";
+            message = I18n.t("Shizukuが起動していない");
             running = false;
             waiting = false;
             Config.prefs(this).edit().putBoolean("desiredRunning", false).apply();
@@ -141,7 +141,7 @@ public class WatchService extends Service {
     private final Runnable bindTimeout = () -> {
         if (!bindPending || service != null) return;
         bindPending = false;
-        message = "接続がタイムアウトした（再接続中）";
+        message = I18n.t("接続がタイムアウトした（再接続中）");
         unbindConn();
         if (running) scheduleRebind();
     };
@@ -163,7 +163,7 @@ public class WatchService extends Service {
         handler.removeCallbacks(rebind);
         handler.removeCallbacks(bindTimeout);
         if (running) {
-            message = "Shizukuが停止した（再起動を待っている）";
+            message = I18n.t("Shizukuが停止した（再起動を待っている）");
             notifyTile();
         }
     };
@@ -265,7 +265,7 @@ public class WatchService extends Service {
                         : Config.prefs(WatchService.this).getInt("codeSnap", 735);
                 if (code == 114 || code == 115 || code == 116 || code == other) {
                     Toast.makeText(WatchService.this,
-                            "そのコードは使えない（電源/音量/重複）: " + code,
+                            I18n.t("そのコードは使えない（電源/音量/重複）: ") + code,
                             Toast.LENGTH_LONG).show();
                     return;
                 }
@@ -275,7 +275,7 @@ public class WatchService extends Service {
                     Config.prefs(WatchService.this).edit().putInt("codeCamera", code).apply();
                 }
                 Toast.makeText(WatchService.this,
-                        "記録した: " + target + " code=" + code, Toast.LENGTH_LONG).show();
+                        I18n.t("記録した: ") + target + " code=" + code, Toast.LENGTH_LONG).show();
                 push(WatchService.this);
             });
         }
@@ -291,7 +291,7 @@ public class WatchService extends Service {
                 return;
             }
             if (binder == null || !binder.pingBinder()) {
-                message = "接続に失敗（サービスが応答しない）";
+                message = I18n.t("接続に失敗（サービスが応答しない）");
                 try { Shizuku.unbindUserService(args(getPackageName()), conn, true); }
                 catch (Throwable ignored) {}
                 if (running) scheduleRebind();
@@ -300,7 +300,7 @@ public class WatchService extends Service {
             IKeyService s = IKeyService.Stub.asInterface(binder);
             service = s;
             rebindAttempts = 0;
-            message = "稼働中";
+            message = I18n.t("稼働中");
             notifyTile();
             binderRun(() -> {
                 try {
@@ -315,7 +315,7 @@ public class WatchService extends Service {
             service = null;
             bindPending = false;
             if (running) {
-                message = "切断された（再接続中）";
+                message = I18n.t("切断された（再接続中）");
                 notifyTile();
                 scheduleRebind();
             }
@@ -391,6 +391,7 @@ public class WatchService extends Service {
 
     @Override public void onCreate() {
         super.onCreate();
+        I18n.init(this);
         try {
             Shizuku.addBinderReceivedListenerSticky(binderReceived);
             Shizuku.addBinderDeadListener(binderDead);
@@ -458,7 +459,7 @@ public class WatchService extends Service {
             catch (Throwable ignored) {}
             running = false;
             service = null;
-            message = "停止中";
+            message = I18n.t("停止中");
         }
         binderExec.shutdownNow();
         super.onDestroy();
@@ -476,12 +477,12 @@ public class WatchService extends Service {
         if (ACTION_TEST_CTS.equals(action)) {
             IKeyService s = service;
             if (s == null) {
-                Toast.makeText(this, "Shizukuに接続していない", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, I18n.t("Shizukuに接続していない"), Toast.LENGTH_SHORT).show();
             } else new Thread(() -> {
                 try {
                     boolean ok = s.triggerCts();
                     handler.post(() -> Toast.makeText(this,
-                            ok ? "かこって検索を呼んだ" : "かこって検索が開かなかった（診断タブ確認）",
+                            ok ? I18n.t("かこって検索を呼んだ") : I18n.t("かこって検索が開かなかった（診断タブ確認）"),
                             Toast.LENGTH_LONG).show());
                 } catch (RemoteException ignored) {}
             }).start();
@@ -491,7 +492,7 @@ public class WatchService extends Service {
             IKeyService s = service;
             String target = intent.getStringExtra(EXTRA_TARGET);
             if (s == null) {
-                Toast.makeText(this, "Shizukuに接続していない", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, I18n.t("Shizukuに接続していない"), Toast.LENGTH_SHORT).show();
             } else if (target != null) new Thread(() -> {
                 try { s.learn(target); } catch (RemoteException ignored) {}
             }).start();
@@ -500,7 +501,7 @@ public class WatchService extends Service {
         if (ACTION_TEST_TRIGGER.equals(action)) {
             String trigger = intent.getStringExtra(EXTRA_TRIGGER);
             if (trigger != null) {
-                lastTrigger = trigger + "（テスト）";
+                lastTrigger = trigger + I18n.t("（テスト）");
                 execute(trigger, Config.action(this, trigger));
             }
             return stopIfIdle(startId);
@@ -508,7 +509,7 @@ public class WatchService extends Service {
         if (ACTION_PAUSE.equals(action) || ACTION_RESUME.equals(action)) {
             boolean pause = ACTION_PAUSE.equals(action);
             Config.prefs(this).edit().putBoolean("pausedAll", pause).apply();
-            message = pause ? "一時停止中" : "稼働中";
+            message = pause ? I18n.t("一時停止中") : I18n.t("稼働中");
             notifyTile();
             if (service != null) configureDirect();
             startForeground(1, notification());
@@ -551,20 +552,20 @@ public class WatchService extends Service {
         }
         if (!up) {
             if (running) {
-                message = "Shizukuが停止した（再起動を待っている）";
+                message = I18n.t("Shizukuが停止した（再起動を待っている）");
                 return;
             }
             if (!waitingForShizuku) {
                 waitingForShizuku = true;
                 waiting = true;
-                message = "Shizukuの起動を待っている…";
+                message = I18n.t("Shizukuの起動を待っている…");
                 notifyTile();
                 handler.postDelayed(giveUpWaiting, SHIZUKU_WAIT_MS);
             }
             return;
         }
         if (!granted) {
-            message = "Shizukuの許可が必要";
+            message = I18n.t("Shizukuの許可が必要");
             running = false;
             waiting = false;
             Config.prefs(this).edit().putBoolean("desiredRunning", false).apply();
@@ -582,7 +583,7 @@ public class WatchService extends Service {
             handler.postDelayed(bindTimeout, 10000);
         } catch (Throwable t) {
             bindPending = false;
-            message = "接続に失敗: " + t.getMessage();
+            message = I18n.t("接続に失敗: ") + t.getMessage();
             running = false;
             waiting = false;
             Config.prefs(this).edit().putBoolean("desiredRunning", false).apply();
@@ -595,7 +596,7 @@ public class WatchService extends Service {
         syncProximitySensor();
         Config.prefs(this).edit()
                 .putBoolean("desiredRunning", true).putBoolean("manualStop", false).apply();
-        message = "接続中…";
+        message = I18n.t("接続中…");
     }
 
     private void stopAll() {
@@ -614,7 +615,7 @@ public class WatchService extends Service {
         Config.prefs(this).edit()
                 .putBoolean("desiredRunning", false).putBoolean("manualStop", true)
                 .putBoolean("pausedAll", false).apply();
-        message = "停止中";
+        message = I18n.t("停止中");
         new Thread(() -> {
             try { if (s != null) s.destroy(); } catch (Exception ignored) {}
             handler.post(() -> {
@@ -642,12 +643,12 @@ public class WatchService extends Service {
         return new Notification.Builder(this, "keys")
                 .setSmallIcon(android.R.drawable.ic_dialog_info)
                 .setContentTitle(Config.prefs(this).getBoolean("pausedAll", false)
-                        ? "ColorKeys 一時停止中" : "ColorKeys 稼働中")
+                        ? I18n.t("ColorKeys 一時停止中") : I18n.t("ColorKeys 稼働中"))
                 .setContentText(Config.prefs(this).getBoolean("pausedAll", false)
-                        ? "トリガーを一時停止している（タイル／アプリで再開）"
-                        : "ボタンとナビバーを見張っている")
+                        ? I18n.t("トリガーを一時停止している（タイル／アプリで再開）")
+                        : I18n.t("ボタンとナビバーを見張っている"))
                 .setContentIntent(open)
-                .addAction(new Notification.Action.Builder(null, "停止", stop).build())
+                .addAction(new Notification.Action.Builder(null, I18n.t("停止"), stop).build())
                 .setOngoing(true)
                 .build();
     }
@@ -742,10 +743,10 @@ public class WatchService extends Service {
                 } else if (i != null) {
                     i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                     try { startActivity(i); } catch (Exception e) {
-                        Toast.makeText(this, "指定アプリが開けない", Toast.LENGTH_LONG).show();
+                        Toast.makeText(this, I18n.t("指定アプリが開けない"), Toast.LENGTH_LONG).show();
                     }
                 } else {
-                    Toast.makeText(this, "指定アプリが開けない（未選択か削除済み）",
+                    Toast.makeText(this, I18n.t("指定アプリが開けない（未選択か削除済み）"),
                             Toast.LENGTH_LONG).show();
                 }
                 break;
@@ -753,7 +754,7 @@ public class WatchService extends Service {
             case "url": {
                 String url = Config.triggerUrl(this, triggerId).trim();
                 if (url.isEmpty()) {
-                    Toast.makeText(this, "URLが未設定だよ", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(this, I18n.t("URLが未設定だよ"), Toast.LENGTH_SHORT).show();
                     break;
                 }
                 if (service != null) {
@@ -765,7 +766,7 @@ public class WatchService extends Service {
                         i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                         startActivity(i);
                     } catch (Exception e) {
-                        Toast.makeText(this, "URLを開けなかった", Toast.LENGTH_SHORT).show();
+                        Toast.makeText(this, I18n.t("URLを開けなかった"), Toast.LENGTH_SHORT).show();
                     }
                 }
                 break;
@@ -785,7 +786,7 @@ public class WatchService extends Service {
 
     private void shellOrToast(String cmd) {
         if (!shell(cmd)) {
-            Toast.makeText(this, "Shizukuに接続していない", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, I18n.t("Shizukuに接続していない"), Toast.LENGTH_SHORT).show();
         }
     }
 
@@ -831,7 +832,7 @@ public class WatchService extends Service {
                 Settings.System.SCREEN_BRIGHTNESS_MODE,
                 Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL);
         if (mode == Settings.System.SCREEN_BRIGHTNESS_MODE_AUTOMATIC) {
-            Toast.makeText(this, "自動明るさONのため明るさ変更は効かないよ",
+            Toast.makeText(this, I18n.t("自動明るさONのため明るさ変更は効かないよ"),
                     Toast.LENGTH_SHORT).show();
             return;
         }
@@ -843,7 +844,7 @@ public class WatchService extends Service {
                 Settings.System.putInt(getContentResolver(),
                         Settings.System.SCREEN_BRIGHTNESS, next);
             } catch (Exception e) {
-                Toast.makeText(this, "明るさを変更できなかった",
+                Toast.makeText(this, I18n.t("明るさを変更できなかった"),
                         Toast.LENGTH_SHORT).show();
             }
         }
@@ -851,7 +852,7 @@ public class WatchService extends Service {
 
     private void toggleScreenRecord() {
         if (service == null) {
-            Toast.makeText(this, "Shizukuに接続していない", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, I18n.t("Shizukuに接続していない"), Toast.LENGTH_SHORT).show();
             return;
         }
         new Thread(() -> {
@@ -863,7 +864,7 @@ public class WatchService extends Service {
             if (alive) {
                 shellSync("kill -INT " + pid + "; rm -f " + pidFile);
                 diagLog("screen_record stopped pid=" + pid);
-                toastAsync("画面録画を停止した（Movies/ColorKeys）");
+                toastAsync(I18n.t("画面録画を停止した（Movies/ColorKeys）"));
                 return;
             }
             String ts = new java.text.SimpleDateFormat("yyyyMMdd_HHmmss",
@@ -874,13 +875,13 @@ public class WatchService extends Service {
                     + "' >/dev/null 2>&1 & echo $! > " + pidFile + "; cat "
                     + pidFile + ")");
             diagLog("screen_record started pid=" + out + " path=" + path);
-            toastAsync("画面録画を開始した（最大3分）");
+            toastAsync(I18n.t("画面録画を開始した（最大3分）"));
         }).start();
     }
 
     private void toggleWifi() {
         if (service == null) {
-            Toast.makeText(this, "Shizukuに接続していない", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, I18n.t("Shizukuに接続していない"), Toast.LENGTH_SHORT).show();
             return;
         }
         new Thread(() -> {
@@ -901,13 +902,13 @@ public class WatchService extends Service {
             diagLog("wifi_toggle " + (on ? "on->off" : "off->on") + " out=" + out);
             boolean ok = out != null && !out.toLowerCase(java.util.Locale.US)
                     .contains("error") && !out.contains("Exception");
-            toastAsync(ok ? ("Wi-Fi " + (on ? "OFF" : "ON")) : "Wi-Fi の切替に失敗");
+            toastAsync(ok ? ("Wi-Fi " + (on ? "OFF" : "ON")) : I18n.t("Wi-Fi の切替に失敗"));
         }).start();
     }
 
     private void toggleBluetooth() {
         if (service == null) {
-            Toast.makeText(this, "Shizukuに接続していない", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, I18n.t("Shizukuに接続していない"), Toast.LENGTH_SHORT).show();
             return;
         }
         new Thread(() -> {
@@ -924,18 +925,18 @@ public class WatchService extends Service {
             boolean ok = out != null && !out.toLowerCase(java.util.Locale.US)
                     .contains("error") && !out.contains("Exception")
                     && !out.toLowerCase(java.util.Locale.US).contains("unknown");
-            toastAsync(ok ? ("Bluetooth " + (on ? "OFF" : "ON")) : "Bluetooth の切替に失敗");
+            toastAsync(ok ? ("Bluetooth " + (on ? "OFF" : "ON")) : I18n.t("Bluetooth の切替に失敗"));
         }).start();
     }
 
     private void runShellCmd(String triggerId) {
         String cmd = Config.triggerString(this, "shell", triggerId).trim();
         if (cmd.isEmpty()) {
-            Toast.makeText(this, "シェルコマンドが未設定だよ", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, I18n.t("シェルコマンドが未設定だよ"), Toast.LENGTH_SHORT).show();
             return;
         }
         if (service == null) {
-            Toast.makeText(this, "Shizukuに接続していない", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, I18n.t("Shizukuに接続していない"), Toast.LENGTH_SHORT).show();
             return;
         }
         new Thread(() -> {
@@ -948,7 +949,7 @@ public class WatchService extends Service {
     private void openIntentUri(String triggerId) {
         String uri = Config.triggerString(this, "intent", triggerId).trim();
         if (uri.isEmpty()) {
-            Toast.makeText(this, "Intent URIが未設定だよ", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, I18n.t("Intent URIが未設定だよ"), Toast.LENGTH_SHORT).show();
             return;
         }
         try {
@@ -956,7 +957,7 @@ public class WatchService extends Service {
             i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             startActivity(i);
         } catch (Exception e) {
-            Toast.makeText(this, "Intentを開けなかった: " + e.getMessage(),
+            Toast.makeText(this, I18n.t("Intentを開けなかった: ") + e.getMessage(),
                     Toast.LENGTH_LONG).show();
         }
     }
@@ -966,7 +967,7 @@ public class WatchService extends Service {
         int slash = spec.indexOf('/');
         if (slash <= 0 || slash == spec.length() - 1) {
             Toast.makeText(this,
-                    "ショートカット形式が違うよ（パッケージ名/ショートカットID）",
+                    I18n.t("ショートカット形式が違うよ（パッケージ名/ショートカットID）"),
                     Toast.LENGTH_LONG).show();
             return;
         }
@@ -977,7 +978,7 @@ public class WatchService extends Service {
         try {
             if (!la.hasShortcutHostPermission()) {
                 Toast.makeText(this,
-                        "ショートカット起動にはホームアプリ権限が必要だよ",
+                        I18n.t("ショートカット起動にはホームアプリ権限が必要だよ"),
                         Toast.LENGTH_LONG).show();
                 diagLog("shortcut: no host permission for " + spec);
                 return;
@@ -992,13 +993,13 @@ public class WatchService extends Service {
                                     | LauncherApps.ShortcutQuery.FLAG_MATCH_PINNED),
                     android.os.Process.myUserHandle());
             if (list == null || list.isEmpty()) {
-                Toast.makeText(this, "ショートカットが見つからない: " + spec,
+                Toast.makeText(this, I18n.t("ショートカットが見つからない: ") + spec,
                         Toast.LENGTH_LONG).show();
                 return;
             }
             la.startShortcut(list.get(0), null, null);
         } catch (Exception e) {
-            Toast.makeText(this, "ショートカットを開けなかった: " + e.getMessage(),
+            Toast.makeText(this, I18n.t("ショートカットを開けなかった: ") + e.getMessage(),
                     Toast.LENGTH_LONG).show();
         }
     }
@@ -1017,7 +1018,7 @@ public class WatchService extends Service {
             Intent i = new Intent(camAction);
             i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             try { startActivity(i); } catch (Exception e) {
-                Toast.makeText(this, "カメラを開けなかった", Toast.LENGTH_LONG).show();
+                Toast.makeText(this, I18n.t("カメラを開けなかった"), Toast.LENGTH_LONG).show();
             }
         }
     }
@@ -1066,15 +1067,15 @@ public class WatchService extends Service {
         String shellMode;
         if (cur == AudioManager.RINGER_MODE_NORMAL) {
             next = AudioManager.RINGER_MODE_VIBRATE;
-            label = "バイブモード";
+            label = I18n.t("バイブモード");
             shellMode = "VIBRATE";
         } else if (cur == AudioManager.RINGER_MODE_VIBRATE) {
             next = AudioManager.RINGER_MODE_SILENT;
-            label = "サイレントモード";
+            label = I18n.t("サイレントモード");
             shellMode = "SILENT";
         } else {
             next = AudioManager.RINGER_MODE_NORMAL;
-            label = "通常モード（着信音ON）";
+            label = I18n.t("通常モード（着信音ON）");
             shellMode = "NORMAL";
         }
         try {
@@ -1088,7 +1089,7 @@ public class WatchService extends Service {
             if (shell("cmd audio set-ringer-mode " + shellMode)) {
                 Toast.makeText(this, label, Toast.LENGTH_SHORT).show();
             } else {
-                Toast.makeText(this, "Shizukuに接続していない", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, I18n.t("Shizukuに接続していない"), Toast.LENGTH_SHORT).show();
             }
         }
     }
@@ -1097,10 +1098,10 @@ public class WatchService extends Service {
         int zen = Settings.Global.getInt(getContentResolver(), "zen_mode", 0);
         boolean enable = (zen == 0);
         if (shell("cmd notification set_dnd " + (enable ? "on" : "off"))) {
-            Toast.makeText(this, enable ? "おやすみモード ON" : "おやすみモード OFF",
+            Toast.makeText(this, enable ? I18n.t("おやすみモード ON") : I18n.t("おやすみモード OFF"),
                     Toast.LENGTH_SHORT).show();
         } else {
-            Toast.makeText(this, "Shizukuに接続していない", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, I18n.t("Shizukuに接続していない"), Toast.LENGTH_SHORT).show();
         }
     }
 
@@ -1118,17 +1119,17 @@ public class WatchService extends Service {
                 Settings.System.ACCELEROMETER_ROTATION, 1);
         int next = (cur == 0) ? 1 : 0;
         if (shell("settings put system accelerometer_rotation " + next)) {
-            Toast.makeText(this, next == 1 ? "画面の自動回転 ON" : "画面回転ロック ON",
+            Toast.makeText(this, next == 1 ? I18n.t("画面の自動回転 ON") : I18n.t("画面回転ロック ON"),
                     Toast.LENGTH_SHORT).show();
         } else {
-            Toast.makeText(this, "Shizukuに接続していない", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, I18n.t("Shizukuに接続していない"), Toast.LENGTH_SHORT).show();
         }
     }
 
     private void switchToLastApp() {
         IKeyService s = service;
         if (s == null) {
-            Toast.makeText(this, "Shizukuに接続していない", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, I18n.t("Shizukuに接続していない"), Toast.LENGTH_SHORT).show();
             return;
         }
         new Thread(() -> {
@@ -1210,7 +1211,7 @@ public class WatchService extends Service {
                 torchState.put(fallbackId, !on);
             }
         } catch (CameraAccessException | RuntimeException e) {
-            Toast.makeText(this, "ライトを切り替えられない（カメラ使用中など）",
+            Toast.makeText(this, I18n.t("ライトを切り替えられない（カメラ使用中など）"),
                     Toast.LENGTH_SHORT).show();
         }
     }
