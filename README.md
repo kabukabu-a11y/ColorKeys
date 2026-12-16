@@ -34,7 +34,7 @@ ColorOS向けのShizukuアプリ。ナビバー長押し・2回押し、電源�
   `am start` を経由せず直接起動する。
 - かこって検索は voiceinteraction サービス経由（MiCTSの公開方式）。
 - UIは OriginOS-MEMC（自作）の4タブ＋浮遊ガラスピルを移植。
-- 未公開。ビルドは `./build.sh`（手動ビルド、GitHub不使用）。
+- ビルドは `./build.sh`（手動ビルド）。
 
 ## クレジット / ライセンス
 
