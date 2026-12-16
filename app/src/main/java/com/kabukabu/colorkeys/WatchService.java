@@ -1,5 +1,6 @@
 package com.kabukabu.colorkeys;
 
+import android.app.KeyguardManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -11,7 +12,9 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.ServiceConnection;
+import android.content.pm.LauncherApps;
 import android.content.pm.PackageManager;
+import android.content.pm.ShortcutInfo;
 import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
@@ -22,6 +25,7 @@ import android.hardware.camera2.CameraManager;
 import android.hardware.display.DisplayManager;
 import android.media.AudioManager;
 import android.net.Uri;
+import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
@@ -47,6 +51,8 @@ public class WatchService extends Service {
     static final String ACTION_TEST_CTS = "test_cts";
     static final String ACTION_LEARN = "learn";
     static final String ACTION_TEST_TRIGGER = "test_trigger";
+    static final String ACTION_PAUSE = "pause";
+    static final String ACTION_RESUME = "resume";
     static final String EXTRA_TARGET = "target";
     static final String EXTRA_TRIGGER = "trigger";
 
@@ -165,7 +171,7 @@ public class WatchService extends Service {
     static Shizuku.UserServiceArgs args(String pkg) {
         return new Shizuku.UserServiceArgs(
                 new ComponentName(pkg, KeyService.class.getName()))
-                .daemon(false).processNameSuffix("keys").debuggable(false).version(3);
+                .daemon(false).processNameSuffix("keys").debuggable(false).version(4);
     }
 
     static boolean shizukuReady() {
@@ -218,8 +224,12 @@ public class WatchService extends Service {
     }
 
     private final IActionCallback callback = new IActionCallback.Stub() {
-        @Override public void onTrigger(String triggerId, boolean handledInShell) {
+        @Override public void onTrigger(String triggerId, String actionId,
+                                        boolean handledInShell) {
             handler.post(() -> {
+                if (Config.prefs(WatchService.this).getBoolean("pausedAll", false)) {
+                    return;
+                }
                 if (!Config.enabled(WatchService.this, triggerId)) return;
                 // Pocket mistouch prevention for hardware keys
                 if (!triggerId.startsWith("nav_")
@@ -229,7 +239,14 @@ public class WatchService extends Service {
                 }
                 lastTrigger = triggerId;
                 if (Config.prefs(WatchService.this).getBoolean("vibrate", true)) vibrate();
-                if (!handledInShell) execute(triggerId);
+                if (Config.prefs(WatchService.this)
+                        .getBoolean("feedbackToast", false)) {
+                    Toast.makeText(WatchService.this,
+                            Config.triggerLabel(triggerId) + " → "
+                                    + Config.actionLabel(actionId),
+                            Toast.LENGTH_SHORT).show();
+                }
+                if (!handledInShell) execute(triggerId, actionId);
             });
         }
 
@@ -338,9 +355,30 @@ public class WatchService extends Service {
                 && Config.prefs(this).getBoolean("pocketGuard", true);
         final int fRot = rot;
         final boolean fOn = on;
+        final boolean fCharging = isCharging();
+        KeyguardManager kg = getSystemService(KeyguardManager.class);
+        final boolean fLocked = kg != null && kg.isKeyguardLocked();
         binderExec.execute(() -> {
-            try { s.setDisplayState(fRot, fOn, near); } catch (RemoteException ignored) {}
+            try {
+                s.setDisplayState(fRot, fOn, near, fCharging, fLocked);
+            } catch (RemoteException ignored) {}
         });
+    }
+
+    private boolean isCharging() {
+        Intent sticky = registerReceiver(null,
+                new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        if (sticky == null) return false;
+        int status = sticky.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
+        int plugged = sticky.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0);
+        return status == BatteryManager.BATTERY_STATUS_CHARGING
+                || status == BatteryManager.BATTERY_STATUS_FULL
+                || plugged != 0;
+    }
+
+    private boolean keyguardLocked() {
+        KeyguardManager kg = getSystemService(KeyguardManager.class);
+        return kg != null && kg.isKeyguardLocked();
     }
 
     @Override public void onCreate() {
@@ -361,6 +399,9 @@ public class WatchService extends Service {
         IntentFilter filter = new IntentFilter();
         filter.addAction(Intent.ACTION_SCREEN_ON);
         filter.addAction(Intent.ACTION_SCREEN_OFF);
+        filter.addAction(Intent.ACTION_USER_PRESENT);
+        filter.addAction(Intent.ACTION_POWER_CONNECTED);
+        filter.addAction(Intent.ACTION_POWER_DISCONNECTED);
         if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(screenReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
         } else {
@@ -450,8 +491,17 @@ public class WatchService extends Service {
             String trigger = intent.getStringExtra(EXTRA_TRIGGER);
             if (trigger != null) {
                 lastTrigger = trigger + "（テスト）";
-                execute(trigger);
+                execute(trigger, Config.action(this, trigger));
             }
+            return stopIfIdle(startId);
+        }
+        if (ACTION_PAUSE.equals(action) || ACTION_RESUME.equals(action)) {
+            boolean pause = ACTION_PAUSE.equals(action);
+            Config.prefs(this).edit().putBoolean("pausedAll", pause).apply();
+            message = pause ? "一時停止中" : "稼働中";
+            notifyTile();
+            if (service != null) configureDirect();
+            startForeground(1, notification());
             return stopIfIdle(startId);
         }
         if (ACTION_PUSH.equals(action)) {
@@ -552,7 +602,8 @@ public class WatchService extends Service {
         handler.removeCallbacks(giveUpWaiting);
         handler.removeCallbacks(rebind);
         Config.prefs(this).edit()
-                .putBoolean("desiredRunning", false).putBoolean("manualStop", true).apply();
+                .putBoolean("desiredRunning", false).putBoolean("manualStop", true)
+                .putBoolean("pausedAll", false).apply();
         message = "停止中";
         new Thread(() -> {
             try { if (s != null) s.destroy(); } catch (Exception ignored) {}
@@ -580,8 +631,11 @@ public class WatchService extends Service {
                 PendingIntent.FLAG_IMMUTABLE);
         return new Notification.Builder(this, "keys")
                 .setSmallIcon(android.R.drawable.ic_dialog_info)
-                .setContentTitle("ColorKeys 稼働中")
-                .setContentText("ボタンとナビバーを見張っている")
+                .setContentTitle(Config.prefs(this).getBoolean("pausedAll", false)
+                        ? "ColorKeys 一時停止中" : "ColorKeys 稼働中")
+                .setContentText(Config.prefs(this).getBoolean("pausedAll", false)
+                        ? "トリガーを一時停止している（タイル／アプリで再開）"
+                        : "ボタンとナビバーを見張っている")
                 .setContentIntent(open)
                 .addAction(new Notification.Action.Builder(null, "停止", stop).build())
                 .setOngoing(true)
@@ -620,8 +674,7 @@ public class WatchService extends Service {
 
     // ---------- actions (app side) ----------
 
-    private void execute(String triggerId) {
-        String action = Config.action(this, triggerId);
+    private void execute(String triggerId, String action) {
         switch (action) {
             case "none": break;
             case "camera": {
@@ -651,6 +704,20 @@ public class WatchService extends Service {
             case "next": mediaKey(KeyEvent.KEYCODE_MEDIA_NEXT); break;
             case "prev": mediaKey(KeyEvent.KEYCODE_MEDIA_PREVIOUS); break;
             case "media_stop": mediaKey(KeyEvent.KEYCODE_MEDIA_STOP); break;
+            case "seek_forward": mediaKey(KeyEvent.KEYCODE_MEDIA_FAST_FORWARD); break;
+            case "seek_back": mediaKey(KeyEvent.KEYCODE_MEDIA_REWIND); break;
+            case "volume_up": adjustVolume(true); break;
+            case "volume_down": adjustVolume(false); break;
+            case "brightness_up": adjustBrightness(true); break;
+            case "brightness_down": adjustBrightness(false); break;
+            case "zoom_in": shellOrToast("input keyevent 168"); break;
+            case "zoom_out": shellOrToast("input keyevent 169"); break;
+            case "screen_record": toggleScreenRecord(); break;
+            case "wifi_toggle": toggleWifi(); break;
+            case "bluetooth_toggle": toggleBluetooth(); break;
+            case "shell_cmd": runShellCmd(triggerId); break;
+            case "intent": openIntentUri(triggerId); break;
+            case "shortcut": openShortcut(triggerId); break;
             case "lock": shell("input keyevent 223"); break;
             case "app": {
                 String pkg = Config.appPkg(this, triggerId);
@@ -705,12 +772,234 @@ public class WatchService extends Service {
         }
     }
 
+
+    private void shellOrToast(String cmd) {
+        if (!shell(cmd)) {
+            Toast.makeText(this, "Shizukuに接続していない", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    /** Runs a shell command via the Shizuku service and returns its
+     *  output ("" when unavailable). Call off the main thread. */
+    private String shellSync(String cmd) {
+        IKeyService s = service;
+        if (s == null) return null;
+        try {
+            String out = s.shell(cmd);
+            return out == null ? "" : out.trim();
+        } catch (RemoteException e) {
+            return null;
+        }
+    }
+
+    private void diagLog(String msg) {
+        IKeyService s = service;
+        if (s == null) return;
+        binderExec.execute(() -> {
+            try { s.log(msg); } catch (RemoteException ignored) {}
+        });
+    }
+
+    private void toastAsync(String msg) {
+        handler.post(() -> Toast.makeText(this, msg, Toast.LENGTH_SHORT).show());
+    }
+
+    private void adjustVolume(boolean up) {
+        AudioManager am = getSystemService(AudioManager.class);
+        if (am == null) { shellOrToast("input keyevent " + (up ? 24 : 25)); return; }
+        try {
+            am.adjustStreamVolume(AudioManager.STREAM_MUSIC,
+                    up ? AudioManager.ADJUST_RAISE : AudioManager.ADJUST_LOWER,
+                    AudioManager.FLAG_SHOW_UI);
+        } catch (Exception e) {
+            shellOrToast("input keyevent " + (up ? 24 : 25));
+        }
+    }
+
+    private void adjustBrightness(boolean up) {
+        int mode = Settings.System.getInt(getContentResolver(),
+                Settings.System.SCREEN_BRIGHTNESS_MODE,
+                Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL);
+        if (mode == Settings.System.SCREEN_BRIGHTNESS_MODE_AUTOMATIC) {
+            Toast.makeText(this, "自動明るさONのため明るさ変更は効かないよ",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+        int cur = Settings.System.getInt(getContentResolver(),
+                Settings.System.SCREEN_BRIGHTNESS, 128);
+        int next = Math.max(5, Math.min(255, cur + (up ? 26 : -26)));
+        if (!shell("settings put system screen_brightness " + next)) {
+            try {
+                Settings.System.putInt(getContentResolver(),
+                        Settings.System.SCREEN_BRIGHTNESS, next);
+            } catch (Exception e) {
+                Toast.makeText(this, "明るさを変更できなかった",
+                        Toast.LENGTH_SHORT).show();
+            }
+        }
+    }
+
+    private void toggleScreenRecord() {
+        if (service == null) {
+            Toast.makeText(this, "Shizukuに接続していない", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        new Thread(() -> {
+            String pidFile = "/data/local/tmp/colorkeys_screenrecord.pid";
+            String pid = shellSync("cat " + pidFile + " 2>/dev/null");
+            boolean alive = pid != null && pid.matches("[0-9]+")
+                    && "alive".equals(shellSync(
+                            "kill -0 " + pid + " 2>/dev/null && echo alive"));
+            if (alive) {
+                shellSync("kill -INT " + pid + "; rm -f " + pidFile);
+                diagLog("screen_record stopped pid=" + pid);
+                toastAsync("画面録画を停止した（Movies/ColorKeys）");
+                return;
+            }
+            String ts = new java.text.SimpleDateFormat("yyyyMMdd_HHmmss",
+                    java.util.Locale.US).format(new java.util.Date());
+            String path = "/sdcard/Movies/ColorKeys/colorkeys_" + ts + ".mp4";
+            String out = shellSync("mkdir -p /sdcard/Movies/ColorKeys"
+                    + " && (screenrecord --time-limit 180 '" + path
+                    + "' >/dev/null 2>&1 & echo $! > " + pidFile + "; cat "
+                    + pidFile + ")");
+            diagLog("screen_record started pid=" + out + " path=" + path);
+            toastAsync("画面録画を開始した（最大3分）");
+        }).start();
+    }
+
+    private void toggleWifi() {
+        if (service == null) {
+            Toast.makeText(this, "Shizukuに接続していない", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        new Thread(() -> {
+            String status = shellSync("cmd wifi status");
+            boolean on = status != null && status.toLowerCase(
+                    java.util.Locale.US).contains("wifi is enabled");
+            if (status == null || status.isEmpty()
+                    || status.toLowerCase(java.util.Locale.US).contains("error")) {
+                String g = shellSync("settings get global wifi_on");
+                on = "1".equals(g);
+            }
+            String out = shellSync("cmd wifi set-wifi-enabled "
+                    + (on ? "disabled" : "enabled"));
+            if (out != null && (out.toLowerCase(java.util.Locale.US)
+                    .contains("error") || out.contains("Exception"))) {
+                shellSync("svc wifi " + (on ? "disable" : "enable"));
+            }
+            diagLog("wifi_toggle " + (on ? "on->off" : "off->on") + " out=" + out);
+            toastAsync("Wi-Fi " + (on ? "OFF" : "ON"));
+        }).start();
+    }
+
+    private void toggleBluetooth() {
+        if (service == null) {
+            Toast.makeText(this, "Shizukuに接続していない", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        new Thread(() -> {
+            boolean on = "1".equals(shellSync("settings get global bluetooth_on"));
+            String out = shellSync("cmd bluetooth_manager "
+                    + (on ? "disable" : "enable"));
+            if (out == null || out.toLowerCase(java.util.Locale.US)
+                    .contains("error") || out.contains("Exception")
+                    || out.toLowerCase(java.util.Locale.US).contains("unknown")) {
+                out = shellSync("svc bluetooth " + (on ? "disable" : "enable"));
+            }
+            diagLog("bluetooth_toggle " + (on ? "on->off" : "off->on")
+                    + " out=" + out);
+            toastAsync("Bluetooth " + (on ? "OFF" : "ON"));
+        }).start();
+    }
+
+    private void runShellCmd(String triggerId) {
+        String cmd = Config.triggerString(this, "shell", triggerId).trim();
+        if (cmd.isEmpty()) {
+            Toast.makeText(this, "シェルコマンドが未設定だよ", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (service == null) {
+            Toast.makeText(this, "Shizukuに接続していない", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        new Thread(() -> {
+            String out = shellSync(cmd);
+            diagLog("shell_cmd " + triggerId + ": " + cmd
+                    + " -> " + (out == null ? "(failed)" : out));
+        }).start();
+    }
+
+    private void openIntentUri(String triggerId) {
+        String uri = Config.triggerString(this, "intent", triggerId).trim();
+        if (uri.isEmpty()) {
+            Toast.makeText(this, "Intent URIが未設定だよ", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        try {
+            Intent i = Intent.parseUri(uri, Intent.URI_INTENT_SCHEME);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+        } catch (Exception e) {
+            Toast.makeText(this, "Intentを開けなかった: " + e.getMessage(),
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void openShortcut(String triggerId) {
+        String spec = Config.triggerString(this, "shortcut", triggerId).trim();
+        int slash = spec.indexOf('/');
+        if (slash <= 0 || slash == spec.length() - 1) {
+            Toast.makeText(this,
+                    "ショートカット形式が違うよ（パッケージ名/ショートカットID）",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        String pkg = spec.substring(0, slash);
+        String id = spec.substring(slash + 1);
+        LauncherApps la = getSystemService(LauncherApps.class);
+        if (la == null) return;
+        try {
+            if (!la.hasShortcutHostPermission()) {
+                Toast.makeText(this,
+                        "ショートカット起動にはホームアプリ権限が必要だよ",
+                        Toast.LENGTH_LONG).show();
+                diagLog("shortcut: no host permission for " + spec);
+                return;
+            }
+            java.util.List<ShortcutInfo> list = la.getShortcuts(
+                    new LauncherApps.ShortcutQuery()
+                            .setPackage(pkg)
+                            .setShortcutIds(java.util.Collections.singletonList(id))
+                            .setQueryFlags(LauncherApps.ShortcutQuery
+                                    .FLAG_MATCH_DYNAMIC
+                                    | LauncherApps.ShortcutQuery.FLAG_MATCH_MANIFEST
+                                    | LauncherApps.ShortcutQuery.FLAG_MATCH_PINNED),
+                    android.os.Process.myUserHandle());
+            if (list == null || list.isEmpty()) {
+                Toast.makeText(this, "ショートカットが見つからない: " + spec,
+                        Toast.LENGTH_LONG).show();
+                return;
+            }
+            la.startShortcut(list.get(0), null, null);
+        } catch (Exception e) {
+            Toast.makeText(this, "ショートカットを開けなかった: " + e.getMessage(),
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
     private void launchCamera() {
+        boolean secure = keyguardLocked();
+        String camAction = secure
+                ? MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA_SECURE
+                : MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA;
         if (service != null) {
-            shell("am start -a " + MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA
+            shell("am start -a " + camAction
+                    + (secure ? " || am start -a "
+                            + MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA : "")
                     + " || input keyevent 27");
         } else {
-            Intent i = new Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA);
+            Intent i = new Intent(camAction);
             i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             try { startActivity(i); } catch (Exception e) {
                 Toast.makeText(this, "カメラを開けなかった", Toast.LENGTH_LONG).show();
@@ -733,8 +1022,9 @@ public class WatchService extends Service {
                     if (pkg.matches("[A-Za-z0-9._]+")) {
                         s.shell("am force-stop " + pkg);
                     }
-                    s.shell("am start -a "
-                            + MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA);
+                    s.shell("am start -a " + (keyguardLocked()
+                            ? MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA_SECURE
+                            : MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA));
                 }
             } catch (RemoteException ignored) {}
         }).start();
@@ -845,6 +1135,35 @@ public class WatchService extends Service {
     }
 
     private void mediaKey(int keyCode) {
+        String target = Config.prefs(this).getString("mediaTargetPkg", "");
+        if (target != null && !target.isEmpty() && service != null
+                && target.matches("[A-Za-z0-9._]+")) {
+            new Thread(() -> {
+                String sessions = shellSync("cmd media_session list-sessions");
+                boolean ok = false;
+                String out = "";
+                if (sessions != null && sessions.contains(target)) {
+                    out = shellSync("cmd media_session dispatch "
+                            + target + " " + keyCode);
+                    ok = out != null
+                            && !out.toLowerCase(java.util.Locale.US)
+                                    .contains("error")
+                            && !out.contains("Exception")
+                            && !out.toLowerCase(java.util.Locale.US)
+                                    .contains("unknown");
+                }
+                diagLog("media key " + keyCode + " target=" + target
+                        + (ok ? " via media_session dispatch"
+                                : " fallback dispatchMediaKeyEvent")
+                        + (out == null || out.isEmpty() ? "" : " out=" + out));
+                if (!ok) handler.post(() -> dispatchMediaKey(keyCode));
+            }).start();
+            return;
+        }
+        dispatchMediaKey(keyCode);
+    }
+
+    private void dispatchMediaKey(int keyCode) {
         AudioManager am = getSystemService(AudioManager.class);
         if (am == null) return;
         am.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, keyCode));

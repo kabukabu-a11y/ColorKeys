@@ -42,17 +42,26 @@ final class Config {
         {"nav_double", "ナビバー 2回押し", "nav"},
         {"snap_single", "アクションボタン 1回押し", "snap"},
         {"snap_double", "アクションボタン 2回押し", "snap"},
+        {"snap_triple", "アクションボタン 3回押し", "snap"},
         {"snap_long", "アクションボタン 長押し", "snap"},
         {"camera_single", "カメラコントロール 1回押し", "camera"},
         {"camera_double", "カメラコントロール 2回押し", "camera"},
         {"camera_long", "カメラコントロール 長押し", "camera"},
+        {"camera_slide_up", "カメラコントロール スライド上（725）", "camera"},
+        {"camera_slide_down", "カメラコントロール スライド下（726）", "camera"},
+        {"camera_half", "カメラコントロール 半押し（720）", "camera"},
         {"power_single", "電源 1回押し", "power"},
         {"power_double", "電源 2回押し", "power"},
+        {"power_triple", "電源 3回押し", "power"},
         {"power_long", "電源 長押し", "power"},
         {"vol_up_long", "音量＋ 長押し", "volume"},
         {"vol_up_double", "音量＋ 2回押し", "volume"},
         {"vol_down_long", "音量− 長押し", "volume"},
         {"vol_down_double", "音量− 2回押し", "volume"},
+        {"chord_snap_vol_up", "同時押し アクションボタン＋音量＋", "chord"},
+        {"chord_snap_vol_down", "同時押し アクションボタン＋音量−", "chord"},
+        {"chord_vol_up_camera", "同時押し 音量＋＋カメラコントロール", "chord"},
+        {"chord_vol_down_camera", "同時押し 音量−＋カメラコントロール", "chord"},
     };
 
     static final String[][] ACTIONS = {
@@ -75,9 +84,23 @@ final class Config {
         {"next", "次の曲"},
         {"prev", "前の曲"},
         {"media_stop", "メディア停止"},
+        {"seek_forward", "10秒送り（早送りキー）"},
+        {"seek_back", "10秒戻し（巻き戻しキー）"},
+        {"volume_up", "音量を上げる"},
+        {"volume_down", "音量を下げる"},
+        {"brightness_up", "明るさを上げる（自動明るさOFF時のみ）"},
+        {"brightness_down", "明るさを下げる（自動明るさOFF時のみ）"},
+        {"zoom_in", "ズームイン（キー送信）"},
+        {"zoom_out", "ズームアウト（キー送信）"},
+        {"screen_record", "画面録画 開始/停止"},
+        {"wifi_toggle", "Wi-Fi オン/オフ"},
+        {"bluetooth_toggle", "Bluetooth オン/オフ"},
         {"lock", "画面ロック"},
         {"app", "指定アプリを開く"},
         {"url", "URL / ディープリンクを開く"},
+        {"shell_cmd", "シェルコマンドを実行"},
+        {"intent", "Intent URIを開く"},
+        {"shortcut", "アプリのショートカットを開く"},
     };
 
     static final String[] HAPTIC_STYLES = {
@@ -99,6 +122,8 @@ final class Config {
             case "power_long": return "gemini";
             case "snap_single": return "sound_cycle";
             case "camera_single": return "camera";
+            case "camera_slide_up": return "volume_up";
+            case "camera_slide_down": return "volume_down";
             default: return "none";
         }
     }
@@ -132,6 +157,95 @@ final class Config {
     static String triggerUrl(Context c, String trigger) {
         String u = prefs(c).getString("url_" + trigger, "");
         return u == null ? "" : u;
+    }
+
+    /** Per-trigger free-text parameter for shell_cmd / intent /
+     *  shortcut actions (keys shell_<trigger> etc.). */
+    static String triggerString(Context c, String kind, String trigger) {
+        String v = prefs(c).getString(kind + "_" + trigger, "");
+        return v == null ? "" : v;
+    }
+
+    // ---- per-app / per-context action overrides (v0.4.0) ----
+    // appOverrides:     {"<pkg>": {"<trigger>": "<action>"}}
+    // contextOverrides: {"landscape"|"screen_off"|"charging":
+    //                    {"<trigger>": "<action>"}}
+    // A missing entry means "follow the default"; an explicit "none"
+    // disables the trigger in that app/context. Resolution order is
+    // app > screen_off > landscape > charging > default and happens
+    // shell-side in KeyService.doFire.
+    static final String[][] CONTEXTS = {
+        {"landscape", "横向きのとき"},
+        {"screen_off", "画面OFFのとき"},
+        {"charging", "充電中のとき"},
+    };
+
+    static boolean isTrigger(String id) {
+        for (String[] t : TRIGGERS) if (t[0].equals(id)) return true;
+        return false;
+    }
+
+    static boolean isContext(String id) {
+        for (String[] t : CONTEXTS) if (t[0].equals(id)) return true;
+        return false;
+    }
+
+    static JSONObject overridesJson(Context c, String key) {
+        try {
+            return new JSONObject(prefs(c).getString(key, "{}"));
+        } catch (Exception e) {
+            return new JSONObject();
+        }
+    }
+
+    /** Sets (action != null) or removes (action == null = inherit)
+     *  one override entry. */
+    static void setOverride(Context c, String prefKey, String outerKey,
+                            String trigger, String action) {
+        JSONObject root = overridesJson(c, prefKey);
+        try {
+            JSONObject inner = root.optJSONObject(outerKey);
+            if (inner == null) inner = new JSONObject();
+            if (action == null) inner.remove(trigger);
+            else inner.put(trigger, action);
+            if (inner.length() == 0) root.remove(outerKey);
+            else root.put(outerKey, inner);
+        } catch (Exception ignored) {}
+        prefs(c).edit().putString(prefKey, root.toString()).apply();
+    }
+
+    /** Validates an imported overrides JSON string; returns the
+     *  cleaned JSON string or null to drop it. */
+    private static String sanitizeOverrides(Object v, boolean appKind) {
+        if (!(v instanceof String)) return null;
+        try {
+            JSONObject in = new JSONObject((String) v);
+            JSONObject out = new JSONObject();
+            java.util.Iterator<String> outer = in.keys();
+            while (outer.hasNext()) {
+                String ok = outer.next();
+                if (appKind) {
+                    if (!ok.matches("[A-Za-z0-9._]+")) continue;
+                } else if (!isContext(ok)) {
+                    continue;
+                }
+                JSONObject innerIn = in.optJSONObject(ok);
+                if (innerIn == null) continue;
+                JSONObject innerOut = new JSONObject();
+                java.util.Iterator<String> inner = innerIn.keys();
+                while (inner.hasNext()) {
+                    String trig = inner.next();
+                    String act = innerIn.optString(trig, "");
+                    if (isTrigger(trig) && isAction(act)) {
+                        innerOut.put(trig, act);
+                    }
+                }
+                if (innerOut.length() > 0) out.put(ok, innerOut);
+            }
+            return out.toString();
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     static Set<String> excludedPackages(Context c) {
@@ -172,15 +286,22 @@ final class Config {
             case "navHoldMs": return clampNum(v, 200, 800);
             case "longMs": return clampNum(v, 300, 1000);
             case "doubleMs": return clampNum(v, 200, 600);
+            case "navDoubleMs": return clampNum(v, 200, 800);
             case "cooldownMs": return clampNum(v, 0, 1500);
             case "vibrateMs": return clampNum(v, 10, 150);
             case "hapticStyle": return clampNum(v, 0, HAPTIC_STYLES.length - 1);
             case "vibrate":
             case "autoStart":
             case "pocketGuard":
+            case "feedbackToast":
+            case "pausedAll":
             case "screenOffKeys": return v instanceof Boolean ? v : null;
             case "customAppPkg":
-            case "customAppLabel": return v instanceof String ? v : null;
+            case "customAppLabel":
+            case "mediaTargetPkg":
+            case "mediaTargetLabel": return v instanceof String ? v : null;
+            case "appOverrides": return sanitizeOverrides(v, true);
+            case "contextOverrides": return sanitizeOverrides(v, false);
             case "excludedPkgs": {
                 if (!(v instanceof String)) return null;
                 try {
@@ -204,7 +325,10 @@ final class Config {
             }
             if (key.equals("appPkg_" + t[0])
                     || key.equals("appLabel_" + t[0])
-                    || key.equals("url_" + t[0])) {
+                    || key.equals("url_" + t[0])
+                    || key.equals("shell_" + t[0])
+                    || key.equals("intent_" + t[0])
+                    || key.equals("shortcut_" + t[0])) {
                 return v instanceof String ? v : null;
             }
         }
@@ -223,6 +347,27 @@ final class Config {
         return trigger;
     }
 
+    private static JSONObject stripDisabled(Context c, String prefKey) {
+        JSONObject root = overridesJson(c, prefKey);
+        JSONObject out = new JSONObject();
+        try {
+            java.util.Iterator<String> outer = root.keys();
+            while (outer.hasNext()) {
+                String ok = outer.next();
+                JSONObject inner = root.optJSONObject(ok);
+                if (inner == null) continue;
+                JSONObject kept = new JSONObject();
+                java.util.Iterator<String> it = inner.keys();
+                while (it.hasNext()) {
+                    String trig = it.next();
+                    if (enabled(c, trig)) kept.put(trig, inner.optString(trig, "none"));
+                }
+                if (kept.length() > 0) out.put(ok, kept);
+            }
+        } catch (Exception ignored) {}
+        return out;
+    }
+
     /** JSON pushed to the shell-side service. */
     static String toJson(Context c) {
         SharedPreferences p = prefs(c);
@@ -233,6 +378,8 @@ final class Config {
             o.put("navHoldMs", p.getInt("navHoldMs", 350));
             o.put("longMs", p.getInt("longMs", 500));
             o.put("doubleMs", p.getInt("doubleMs", 350));
+            o.put("navDoubleMs", p.getInt("navDoubleMs", 350));
+            o.put("pausedAll", p.getBoolean("pausedAll", false));
             o.put("cooldownMs", p.getInt("cooldownMs", 0));
             o.put("screenOffKeys", p.getBoolean("screenOffKeys", true));
             try {
@@ -245,6 +392,10 @@ final class Config {
                 acts.put(t[0], enabled(c, t[0]) ? action(c, t[0]) : "none");
             }
             o.put("actions", acts);
+            // Overrides of a disabled trigger are dropped here so the
+            // trigger's on/off switch always wins shell-side.
+            o.put("appOverrides", stripDisabled(c, "appOverrides"));
+            o.put("contextOverrides", stripDisabled(c, "contextOverrides"));
             return o.toString();
         } catch (Exception e) {
             return "{}";

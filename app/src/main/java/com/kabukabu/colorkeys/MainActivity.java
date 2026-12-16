@@ -71,7 +71,9 @@ public class MainActivity extends Activity {
             setupStatus, defaultAppLabel, learnedCodesLabel, excludedAppsLabel,
             hapticStyleLabel;
     private LinearLayout activeShortcutsBox;
-    private Button toggleBtn;
+    private LinearLayout appOverridesBox, contextOverridesBox;
+    private TextView mediaTargetLabel;
+    private Button toggleBtn, pauseBtn;
     private int currentTab = 0;
     private View navIndicator;
     private List<TextView> navLabels = new ArrayList<>();
@@ -530,6 +532,9 @@ public class MainActivity extends Activity {
             }
         }
         FrameLayout nav = new FrameLayout(this);
+        // Above the glass body (elevation 8dp) or the labels are
+        // drawn under it and blurred out.
+        nav.setElevation(dp(9));
         if (!glassOn) {
             nav.setBackground(roundBg(
                     alpha(blend(pal.card, pal.primary, 0.06f), 232), 31,
@@ -792,6 +797,13 @@ public class MainActivity extends Activity {
         hero.addView(heroSub);
         toggleBtn = filledButton("開始", this::toggleRunning);
         hero.addView(toggleBtn);
+        pauseBtn = tonalButton("一時停止", () -> {
+            boolean paused = prefs.getBoolean("pausedAll", false);
+            WatchService.send(this, paused
+                    ? WatchService.ACTION_RESUME : WatchService.ACTION_PAUSE);
+            handler.postDelayed(this::render, 400);
+        });
+        hero.addView(pauseBtn);
         hero.addView(tonalButton("かこって検索をテスト", () -> {
             if (!WatchService.running) {
                 toast("先に開始してShizukuに接続してね");
@@ -832,7 +844,8 @@ public class MainActivity extends Activity {
                 12.5f, true));
         setup.addView(label(
                 "コントロールセンター（クイック設定）に「ColorKeys」タイルを追加すると、"
-                + "通知シェードからワンタップでON/OFFできるよ。", 12.5f, true));
+                + "通知シェードからワンタップで稼働→一時停止→停止と切り替えられるよ。"
+                + "明るさのアクションは自動明るさOFFのときだけ効くよ。", 12.5f, true));
         page.addView(setup);
     }
 
@@ -892,6 +905,14 @@ public class MainActivity extends Activity {
             String u = Config.triggerUrl(this, triggerId);
             return u.isEmpty() ? "URL（未入力）" : "URL：" + u;
         }
+        if ("shell_cmd".equals(action) || "intent".equals(action)
+                || "shortcut".equals(action)) {
+            String kind = "shell_cmd".equals(action) ? "shell" : action;
+            String v = Config.triggerString(this, kind, triggerId);
+            String name = "shell_cmd".equals(action) ? "シェル"
+                    : "intent".equals(action) ? "Intent" : "ショートカット";
+            return v.isEmpty() ? name + "（未入力）" : name + "：" + v;
+        }
         return Config.actionLabel(action);
     }
 
@@ -902,6 +923,7 @@ public class MainActivity extends Activity {
             {"camera", "カメラコントロール（Quick Button）"},
             {"power", "電源ボタン"},
             {"volume", "音量ボタン（長押し・2回押し）"},
+            {"chord", "同時押し（2つ目を押した時点で発火）"},
         };
 
         for (String[] cat : categories) {
@@ -974,6 +996,11 @@ public class MainActivity extends Activity {
                 pickUrlForTrigger(id, pick);
                 return true;
             }
+            if ("shell_cmd".equals(curAct) || "intent".equals(curAct)
+                    || "shortcut".equals(curAct)) {
+                pickStringForTrigger(id, curAct, pick);
+                return true;
+            }
             return false;
         });
         LinearLayout.LayoutParams pickLp = new LinearLayout.LayoutParams(
@@ -1019,7 +1046,13 @@ public class MainActivity extends Activity {
                 || "recents".equals(action) || "notifications".equals(action)
                 || "qs".equals(action) || "lock".equals(action)
                 || "dnd_toggle".equals(action) || "rotate_toggle".equals(action)
-                || "last_app".equals(action);
+                || "last_app".equals(action) || "screen_record".equals(action)
+                || "wifi_toggle".equals(action)
+                || "bluetooth_toggle".equals(action)
+                || "shell_cmd".equals(action) || "zoom_in".equals(action)
+                || "zoom_out".equals(action)
+                || "brightness_up".equals(action)
+                || "brightness_down".equals(action);
         if (needsShell && WatchService.service == null) {
             toast("このアクションのテストは、先に開始してShizukuに接続してね");
             return;
@@ -1058,6 +1091,11 @@ public class MainActivity extends Activity {
                     }
                     if ("url".equals(action)) {
                         pickUrlForTrigger(triggerId, pick);
+                        return;
+                    }
+                    if ("shell_cmd".equals(action) || "intent".equals(action)
+                            || "shortcut".equals(action)) {
+                        pickStringForTrigger(triggerId, action, pick);
                         return;
                     }
                     prefs.edit().putString("action_" + triggerId, action).apply();
@@ -1111,6 +1149,57 @@ public class MainActivity extends Activity {
                     rebuildActiveShortcuts();
                     WatchService.push(this);
                     toast("URLを設定した");
+                })
+                .setNegativeButton("キャンセル", null)
+                .show();
+    }
+
+    private void pickStringForTrigger(String triggerId, String action, Button pick) {
+        String kind = "shell_cmd".equals(action) ? "shell" : action;
+        String title;
+        String hint;
+        if ("shell_cmd".equals(action)) {
+            title = Config.triggerLabel(triggerId) + " で実行するシェルコマンド";
+            hint = "例: input keyevent 27";
+        } else if ("intent".equals(action)) {
+            title = Config.triggerLabel(triggerId) + " で開くIntent URI";
+            hint = "例: intent:#Intent;action=android.intent.action.VIEW;end";
+        } else {
+            title = Config.triggerLabel(triggerId) + " で開くショートカット";
+            hint = "パッケージ名/ショートカットID";
+        }
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(12), dp(20), dp(4));
+        EditText input = new EditText(this);
+        input.setHint(hint);
+        input.setInputType(InputType.TYPE_CLASS_TEXT);
+        input.setText(Config.triggerString(this, kind, triggerId));
+        box.addView(input);
+        new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setView(box)
+                .setPositiveButton("保存", (d, w) -> {
+                    String v = input.getText().toString().trim();
+                    if (v.isEmpty()) {
+                        toast("空だよ");
+                        return;
+                    }
+                    if ("shortcut".equals(action)) {
+                        int slash = v.indexOf('/');
+                        if (slash <= 0 || slash == v.length() - 1) {
+                            toast("形式が違うよ（パッケージ名/ショートカットID）");
+                            return;
+                        }
+                    }
+                    prefs.edit()
+                            .putString("action_" + triggerId, action)
+                            .putString(kind + "_" + triggerId, v)
+                            .apply();
+                    pick.setText(actionButtonText(triggerId));
+                    rebuildActiveShortcuts();
+                    WatchService.push(this);
+                    toast("設定した");
                 })
                 .setNegativeButton("キャンセル", null)
                 .show();
@@ -1185,6 +1274,8 @@ public class MainActivity extends Activity {
         LinearLayout card = card();
         card.addView(sectionHeader("触覚フィードバック・判定タイミング"));
         card.addView(switchRow("vibrate", true, "発動時にバイブレーション", null));
+        card.addView(switchRow("feedbackToast", false,
+                "発動時にトースト表示", "「トリガー → アクション」を短く表示する"));
 
         hapticStyleLabel = label("", 13.5f, false);
         updateHapticStyleLabel();
@@ -1195,6 +1286,8 @@ public class MainActivity extends Activity {
         card.addView(sliderRow("navHoldMs", 350, 200, 800, "ナビバー長押し判定", "ms"));
         card.addView(sliderRow("longMs", 500, 300, 1000, "ボタン長押し判定", "ms"));
         card.addView(sliderRow("doubleMs", 350, 200, 600, "2回押しの間隔", "ms"));
+        card.addView(sliderRow("navDoubleMs", 350, 200, 800,
+                "ナビバー2回押しの間隔", "ms"));
         card.addView(sliderRow("cooldownMs", 0, 0, 1500,
                 "連続発動クールダウン（0で無効）", "ms"));
         card.addView(switchRow("autoStart", false,
@@ -1225,6 +1318,77 @@ public class MainActivity extends Activity {
                         })));
         page.addView(appCard);
 
+        // Per-app / per-context overrides (v0.4.0)
+        LinearLayout ovCard = card();
+        ovCard.addView(sectionHeader("アプリ別・状況別の割り当て"));
+        ovCard.addView(label(
+                "優先順位は アプリ別 ＞ 画面OFF ＞ 横向き ＞ 充電中 ＞ 既定。"
+                + "「なし」を選ぶとそのアプリ／状況では発火しない。"
+                + "アプリ別割り当ては除外アプリより優先される。"
+                + "指定アプリ・URL・シェル等のパラメータはトリガー側の設定を共用する。",
+                12.5f, true));
+        ovCard.addView(label("アプリ別", 14f, false));
+        appOverridesBox = new LinearLayout(this);
+        appOverridesBox.setOrientation(LinearLayout.VERTICAL);
+        ovCard.addView(appOverridesBox);
+        ovCard.addView(tonalButton("アプリ別割り当てを追加", () ->
+                pickAppDialog("割り当てを変えるアプリ", "", (pkg, appLabel) ->
+                        pickTriggerDialog(appLabel + " での割り当て", trig ->
+                                pickOverrideAction(
+                                        appLabel + " / " + Config.triggerLabel(trig),
+                                        null, act -> {
+                                            Config.setOverride(this, "appOverrides",
+                                                    pkg, trig, act);
+                                            rebuildOverrides();
+                                            WatchService.push(this);
+                                        })))));
+        ovCard.addView(label("状況別", 14f, false));
+        contextOverridesBox = new LinearLayout(this);
+        contextOverridesBox.setOrientation(LinearLayout.VERTICAL);
+        ovCard.addView(contextOverridesBox);
+        for (String[] ctx : Config.CONTEXTS) {
+            String ctxKey = ctx[0];
+            String ctxLabel = ctx[1];
+            ovCard.addView(tonalButton(ctxLabel + "の割り当てを追加", () ->
+                    pickTriggerDialog(ctxLabel + "の割り当て", trig ->
+                            pickOverrideAction(
+                                    ctxLabel + " / " + Config.triggerLabel(trig),
+                                    null, act -> {
+                                        Config.setOverride(this, "contextOverrides",
+                                                ctxKey, trig, act);
+                                        rebuildOverrides();
+                                        WatchService.push(this);
+                                    }))));
+        }
+        rebuildOverrides();
+        page.addView(ovCard);
+
+        // Media target app
+        LinearLayout mediaCard = card();
+        mediaCard.addView(sectionHeader("メディア操作の対象アプリ"));
+        mediaCard.addView(label(
+                "再生・曲送り・10秒送り等を送るアプリを指定できる。"
+                + "未指定なら従来通り前面のメディアセッションへ送る。"
+                + "指定アプリのセッションが無いときは従来方式にフォールバックする。",
+                12.5f, true));
+        mediaTargetLabel = label("", 13.5f, false);
+        updateMediaTargetLabel();
+        mediaCard.addView(mediaTargetLabel);
+        mediaCard.addView(tonalButton("対象アプリを選ぶ", () ->
+                pickAppDialog("メディア操作の対象アプリ",
+                        prefs.getString("mediaTargetPkg", ""), (pkg, appLabel) -> {
+                            prefs.edit().putString("mediaTargetPkg", pkg)
+                                    .putString("mediaTargetLabel", appLabel).apply();
+                            updateMediaTargetLabel();
+                            toast(appLabel + " を対象にした");
+                        })));
+        mediaCard.addView(outlinedButton("対象指定を解除（従来通り）", () -> {
+            prefs.edit().remove("mediaTargetPkg").remove("mediaTargetLabel").apply();
+            updateMediaTargetLabel();
+            toast("対象指定を解除した");
+        }));
+        page.addView(mediaCard);
+
         // Backup
         LinearLayout backup = card();
         backup.addView(sectionHeader("設定の書き出し / 読み込み"));
@@ -1244,6 +1408,113 @@ public class MainActivity extends Activity {
                 + "Snap Keyのログ検知は SnapKey Mapper（Damien-llado、MIT）の公開情報を参照",
                 12.5f, true));
         page.addView(credits);
+    }
+
+    private interface TriggerPicked { void onPicked(String triggerId); }
+    private interface OverridePicked { void onPicked(String actionOrNull); }
+
+    private void pickTriggerDialog(String title, TriggerPicked cb) {
+        String[] labels = new String[Config.TRIGGERS.length];
+        for (int i = 0; i < Config.TRIGGERS.length; i++) {
+            labels[i] = Config.TRIGGERS[i][1];
+        }
+        new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setItems(labels, (d, which) -> cb.onPicked(Config.TRIGGERS[which][0]))
+                .setNegativeButton("キャンセル", null)
+                .show();
+    }
+
+    /** Action picker for overrides; first entry = inherit (null). */
+    private void pickOverrideAction(String title, String current, OverridePicked cb) {
+        String[] labels = new String[Config.ACTIONS.length + 1];
+        labels[0] = "既定に従う（上書き解除）";
+        int checked = 0;
+        for (int i = 0; i < Config.ACTIONS.length; i++) {
+            labels[i + 1] = Config.ACTIONS[i][1];
+            if (Config.ACTIONS[i][0].equals(current)) checked = i + 1;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setSingleChoiceItems(labels, checked, (d, which) -> {
+                    d.dismiss();
+                    cb.onPicked(which == 0 ? null : Config.ACTIONS[which - 1][0]);
+                })
+                .setNegativeButton("キャンセル", null)
+                .show();
+    }
+
+    private String appLabelForPkg(String pkg) {
+        try {
+            PackageManager pm = getPackageManager();
+            return String.valueOf(pm.getApplicationLabel(
+                    pm.getApplicationInfo(pkg, 0)));
+        } catch (Exception e) {
+            return pkg;
+        }
+    }
+
+    private void rebuildOverrides() {
+        rebuildOverrideBox(appOverridesBox, "appOverrides", true);
+        rebuildOverrideBox(contextOverridesBox, "contextOverrides", false);
+    }
+
+    private void rebuildOverrideBox(LinearLayout box, String prefKey, boolean appKind) {
+        if (box == null) return;
+        box.removeAllViews();
+        JSONObject root = Config.overridesJson(this, prefKey);
+        int count = 0;
+        java.util.Iterator<String> outer = root.keys();
+        while (outer.hasNext()) {
+            String outerKey = outer.next();
+            JSONObject inner = root.optJSONObject(outerKey);
+            if (inner == null) continue;
+            String outerLabel = appKind ? appLabelForPkg(outerKey) : outerKey;
+            if (!appKind) {
+                for (String[] ctx : Config.CONTEXTS) {
+                    if (ctx[0].equals(outerKey)) outerLabel = ctx[1];
+                }
+            }
+            java.util.Iterator<String> it = inner.keys();
+            while (it.hasNext()) {
+                String trig = it.next();
+                String act = inner.optString(trig, "none");
+                count++;
+                Button row = new Button(this);
+                row.setAllCaps(false);
+                row.setTextSize(13f);
+                row.setTextColor(pal.text);
+                row.setBackground(roundBg(pal.cardAlt, 12));
+                row.setText(outerLabel + " / " + Config.triggerLabel(trig)
+                        + " → " + Config.actionLabel(act));
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT);
+                lp.topMargin = dp(6);
+                row.setLayoutParams(lp);
+                String fOuter = outerKey;
+                String fLabel = outerLabel;
+                row.setOnClickListener(v -> pickOverrideAction(
+                        fLabel + " / " + Config.triggerLabel(trig), act, picked -> {
+                            Config.setOverride(this, prefKey, fOuter, trig, picked);
+                            rebuildOverrides();
+                            WatchService.push(this);
+                        }));
+                box.addView(row);
+            }
+        }
+        if (count == 0) {
+            box.addView(label("まだ無いよ。", 12.5f, true));
+        }
+    }
+
+    private void updateMediaTargetLabel() {
+        if (mediaTargetLabel == null) return;
+        String pkg = prefs.getString("mediaTargetPkg", "");
+        String label = prefs.getString("mediaTargetLabel", "");
+        mediaTargetLabel.setText(pkg == null || pkg.isEmpty()
+                ? "対象：未指定（従来通り）"
+                : "対象：" + (label == null || label.isEmpty() ? pkg : label));
     }
 
     private void updateExcludedAppsLabel() {
@@ -1737,12 +2008,17 @@ public class MainActivity extends Activity {
     private void render() {
         if (heroTitle == null) return;
         boolean running = WatchService.running;
-        heroTitle.setText(running ? "稼働中" : "停止中");
+        boolean paused = running && prefs.getBoolean("pausedAll", false);
+        heroTitle.setText(paused ? "一時停止中" : running ? "稼働中" : "停止中");
+        if (pauseBtn != null) {
+            pauseBtn.setVisibility(running ? View.VISIBLE : View.GONE);
+            pauseBtn.setText(paused ? "再開する" : "一時停止");
+        }
         if (heroDot != null) {
             heroDot.setTextColor(running ? pal.ok : pal.textSub);
         }
         if (heroStatusChip != null) {
-            heroStatusChip.setText(running ? "● LIVE" : "● OFF");
+            heroStatusChip.setText(paused ? "● PAUSED" : running ? "● LIVE" : "● OFF");
             heroStatusChip.setTextColor(running ? pal.ok : pal.textSub);
             heroStatusChip.setBackground(roundBg(
                     running ? alpha(pal.ok, 34) : pal.cardAlt, 24));
