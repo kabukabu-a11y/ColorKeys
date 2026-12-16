@@ -28,8 +28,18 @@ DEPS_CP="$OUT/deps/shizuku-api/classes.jar:$OUT/deps/shizuku-provider/classes.ja
 "$BT/aapt2" link -I "$ANDROID_JAR" \
   --manifest app/src/main/AndroidManifest.xml \
   --java "$OUT/gen" \
-  --version-code 5 --version-name 0.3.0 \
+  --version-code 6 --version-name 0.3.1 \
   -o "$OUT/unsigned.apk" "$OUT/res.zip"
+
+# Regression guard: AAR manifests are NOT merged by this manual build.
+# The shizuku-provider AAR normally contributes the API_V23 permission
+# and V3_SUPPORT meta-data; without them the Shizuku manager never
+# delivers the binder and the app stays "Shizuku未検知" forever.
+# They are declared by hand in AndroidManifest.xml -- fail loudly if
+# they ever disappear.
+MANIFEST_DUMP=$("$BT/aapt2" dump xmltree "$OUT/unsigned.apk" --file AndroidManifest.xml)
+grep -q 'moe.shizuku.manager.permission.API_V23' <<<"$MANIFEST_DUMP"
+grep -q 'moe.shizuku.client.V3_SUPPORT' <<<"$MANIFEST_DUMP"
 
 # The liquidglass AAR references com.qmdeve.liquidglass.R$raw but ships no
 # R class (Gradle normally generates it). Without this the app dies with
@@ -84,6 +94,6 @@ fi
 mkdir -p "$HOME/workspace/your_files"
 "$BT/apksigner" sign --ks "$KS" --ks-key-alias colorkeys \
   --ks-pass "pass:$KS_PASS" --key-pass "pass:$KS_PASS" \
-  --out "$HOME/workspace/your_files/ColorKeys-0.3.0.apk" "$OUT/aligned.apk"
-"$BT/apksigner" verify --print-certs "$HOME/workspace/your_files/ColorKeys-0.3.0.apk" | head -3
-ls -la "$HOME/workspace/your_files/ColorKeys-0.3.0.apk"
+  --out "$HOME/workspace/your_files/ColorKeys-0.3.1.apk" "$OUT/aligned.apk"
+"$BT/apksigner" verify --print-certs "$HOME/workspace/your_files/ColorKeys-0.3.1.apk" | head -3
+ls -la "$HOME/workspace/your_files/ColorKeys-0.3.1.apk"

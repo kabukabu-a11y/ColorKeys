@@ -11,6 +11,13 @@
     <uses-permission android:name="android.permission.FLASHLIGHT" />
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
     <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />
+    <!-- The manual aapt2 build does not merge AAR manifests, so the two
+         declarations the shizuku-provider AAR normally contributes must
+         live here. Without API_V23 the Shizuku manager never discovers
+         this app as a client and never delivers the binder to our
+         ShizukuProvider, so pingBinder() stays false forever
+         ("Shizuku未検知") even while Shizuku is running. -->
+    <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
     <!-- ShizukuProvider asks the Shizuku manager for the binder; without
          this the manager is invisible to us on Android 11+ package
          visibility rules and the binder may never arrive. -->
@@ -23,6 +30,10 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:theme="@android:style/Theme.Material.NoActionBar"
         android:allowBackup="true">
+        <!-- From the shizuku-provider AAR manifest (not merged by the
+             manual build): declares v3 client support to the manager. -->
+        <meta-data android:name="moe.shizuku.client.V3_SUPPORT"
+            android:value="true" />
         <activity android:name=".MainActivity" android:exported="true"
             android:configChanges="orientation|screenSize|uiMode">
             <intent-filter>
