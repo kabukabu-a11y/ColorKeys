@@ -53,6 +53,8 @@ import android.view.KeyEvent;
 import android.view.Surface;
 import android.widget.Toast;
 import rikka.shizuku.Shizuku;
+import com.topjohnwu.superuser.Shell;
+import com.topjohnwu.superuser.ipc.RootService;
 
 /** Foreground service: binds the Shizuku shell service and runs actions. */
 public class WatchService extends Service {
@@ -666,6 +668,9 @@ public class WatchService extends Service {
     }
 
     private void start() {
+        String mode = Config.connectionMode(this);
+        if ("root".equals(mode)) { startRoot(); return; }
+        if ("wireless".equals(mode)) { startWireless(); return; }
         if (running && service != null) {
             syncProximitySensor();
             configureDirect();
@@ -730,6 +735,118 @@ public class WatchService extends Service {
         message = I18n.t("接続中…");
     }
 
+    /** Root mode (v0.6.0): KeyService in a root process via libsu. */
+    private void startRoot() {
+        if (running && service != null) {
+            syncProximitySensor();
+            configureDirect();
+            return;
+        }
+        if (running && bindPending) return;
+        running = true;
+        bindPending = true;
+        generation++;
+        message = I18n.t("接続中…");
+        notifyTile();
+        syncProximitySensor();
+        Config.prefs(this).edit()
+                .putBoolean("desiredRunning", true)
+                .putBoolean("manualStop", false).apply();
+        new Thread(() -> {
+            boolean rootOk;
+            try { rootOk = Shell.getShell().isRoot(); }
+            catch (Throwable t) { rootOk = false; }
+            final boolean ok = rootOk;
+            handler.post(() -> {
+                if (!running) return;
+                if (!ok) {
+                    // libsu caches a non-root shell; drop it so a later
+                    // grant can succeed without restarting the app.
+                    try { Shell.getCachedShell().close(); }
+                    catch (Throwable ignored) {}
+                    failStart(I18n.t("rootが使えない（suが許可されていない）"));
+                    return;
+                }
+                try {
+                    RootService.bind(new Intent(this, RootKeyService.class), conn);
+                    handler.removeCallbacks(bindTimeout);
+                    handler.postDelayed(bindTimeout, 10000);
+                } catch (Throwable t) {
+                    failStart(I18n.t("接続に失敗: ") + t.getMessage());
+                }
+            });
+        }).start();
+    }
+
+    /** Wireless-debugging mode (v0.6.0): self-connect via libadb. */
+    private void startWireless() {
+        if (running && service != null) {
+            syncProximitySensor();
+            configureDirect();
+            return;
+        }
+        if (running && bindPending) return;
+        if (!WirelessAdb.isPaired(this)) {
+            message = I18n.t("ワイヤレスデバッグのペアリングが必要（設定タブ）");
+            running = false;
+            waiting = false;
+            Config.prefs(this).edit().putBoolean("desiredRunning", false).apply();
+            notifyTile();
+            stopForeground(STOP_FOREGROUND_REMOVE);
+            stopSelf();
+            return;
+        }
+        running = true;
+        bindPending = true;
+        generation++;
+        message = I18n.t("接続中…");
+        notifyTile();
+        syncProximitySensor();
+        Config.prefs(this).edit()
+                .putBoolean("desiredRunning", true)
+                .putBoolean("manualStop", false).apply();
+        new Thread(() -> {
+            try {
+                IKeyService s = WirelessAdb.connectAndLaunch(this);
+                handler.post(() -> {
+                    if (!running) {
+                        try { s.destroy(); } catch (Throwable ignored) {}
+                        return;
+                    }
+                    bindPending = false;
+                    service = s;
+                    rebindAttempts = 0;
+                    message = I18n.t("稼働中");
+                    notifyTile();
+                    binderRun(() -> {
+                        try {
+                            s.setCallback(callback);
+                            s.configure(Config.toJson(WatchService.this));
+                        } catch (RemoteException ignored) {}
+                    });
+                    pushDisplayState();
+                });
+            } catch (Throwable t) {
+                handler.post(() -> {
+                    if (running) {
+                        failStart(I18n.t("接続に失敗: ") + t.getMessage());
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private void failStart(String msg) {
+        bindPending = false;
+        running = false;
+        waiting = false;
+        message = msg;
+        Config.prefs(this).edit().putBoolean("desiredRunning", false).apply();
+        notifyTile();
+        stopForeground(STOP_FOREGROUND_REMOVE);
+        stopSelf();
+    }
+
     private void stopAll() {
         IKeyService s = service;
         service = null;
@@ -753,6 +870,7 @@ public class WatchService extends Service {
                 if (gen != generation || running) return;
                 try { Shizuku.unbindUserService(args(getPackageName()), conn, true); }
                 catch (Throwable ignored) {}
+                try { RootService.unbind(conn); } catch (Throwable ignored) {}
                 stopForeground(STOP_FOREGROUND_REMOVE);
                 stopSelf();
             });

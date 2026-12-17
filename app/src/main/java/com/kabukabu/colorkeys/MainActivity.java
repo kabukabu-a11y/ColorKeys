@@ -85,6 +85,8 @@ public class MainActivity extends Activity {
     private float navPress = 1f, navPressVel = 0f, navPressTarget = 1f;
     private boolean navSpringRunning = false, navDragging = false, navInit = false;
     private ScrollView mainScroll;
+    private ViewGroup rootContent;
+    private TextView osBadge;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private boolean startAfterGrant = false;
     private boolean eventRefreshScheduled = false;
@@ -281,13 +283,69 @@ public class MainActivity extends Activity {
     private LinearLayout card() {
         LinearLayout c = new LinearLayout(this);
         c.setOrientation(LinearLayout.VERTICAL);
-        c.setBackground(roundBg(pal.card, 22, alpha(pal.outline, 110)));
+        // Glass-adapted card surface (v0.6.0): translucent tint +
+        // hairline outline over the page; real refraction glass is
+        // used on the nav pill, header, dialogs and wizard, where a
+        // backdrop bind is cheap and stable while scrolling.
+        c.setBackground(roundBg(alpha(pal.card, lastNight ? 214 : 228), 22,
+                alpha(pal.outline, 130)));
         c.setPadding(dp(16), dp(16), dp(16), dp(16));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.bottomMargin = dp(12);
         c.setLayoutParams(lp);
         return c;
+    }
+
+    /**
+     * Liquid glass (v0.6.0): QmDeve AndroidLiquidGlassView 1.0.5
+     * (MIT). Android 17+ (API 37) gets the full refraction /
+     * dispersion treatment; API 33-36 the standard glass; below 33
+     * callers fall back to translucent surfaces so nothing breaks.
+     */
+    private LiquidGlassView makeGlass(int radiusDp, int tint, float alpha) {
+        if (Build.VERSION.SDK_INT < 33) return null;
+        try {
+            LiquidGlassView g = new LiquidGlassView(this);
+            g.setCornerRadius(dp(radiusDp));
+            g.setTintColorRed(((tint >> 16) & 0xFF) / 255f);
+            g.setTintColorGreen(((tint >> 8) & 0xFF) / 255f);
+            g.setTintColorBlue((tint & 0xFF) / 255f);
+            g.setTintAlpha(alpha);
+            boolean a17 = Build.VERSION.SDK_INT >= 37;
+            g.setBlurRadius(a17 ? 28f : 20f);
+            g.setRefractionHeight(dp(a17 ? 18 : 12));
+            g.setRefractionOffset(-dp(a17 ? 24 : 16));
+            g.setDispersion(a17 ? 0.35f : 0.18f);
+            g.setClickable(false);
+            g.setFocusable(false);
+            return g;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** Wraps content with a glass backdrop bound to the page. */
+    private FrameLayout glassWrap(View content, int radiusDp) {
+        FrameLayout wrap = new FrameLayout(this);
+        LiquidGlassView g = makeGlass(radiusDp, pal.card, lastNight ? 0.5f : 0.6f);
+        if (g != null) {
+            wrap.addView(g, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+            if (rootContent != null) {
+                ViewGroup backdrop = rootContent;
+                wrap.post(() -> { try { g.bind(backdrop); }
+                        catch (Throwable ignored) {} });
+            }
+        } else {
+            wrap.setBackground(roundBg(alpha(pal.card, 235), radiusDp,
+                    alpha(pal.outline, 110)));
+        }
+        wrap.addView(content, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        return wrap;
     }
 
     private TextView sectionHeader(String t) {
@@ -466,7 +524,9 @@ public class MainActivity extends Activity {
         heroStatusChip.setTypeface(Typeface.DEFAULT_BOLD);
         heroStatusChip.setPadding(dp(10), dp(4), dp(10), dp(4));
         bar.addView(heroStatusChip);
-        bar.addView(badge("ColorOS"));
+        osBadge = badge(OsProfile.label(OsProfile.current(this)) + " ▾");
+        osBadge.setOnClickListener(v -> pickOsProfile());
+        bar.addView(osBadge);
         content.addView(bar);
 
         List<LinearLayout> pages = new ArrayList<>();
@@ -494,7 +554,11 @@ public class MainActivity extends Activity {
         buildDiag(pages.get(2));
         buildSettings(pages.get(3));
 
+        rootContent = content;
         setContentView(root);
+        if (!prefs.getBoolean("setupDone", false)) {
+            handler.postDelayed(this::showSetupWizard, 600);
+        }
         selectTab(clampInt(prefs.getInt("currentTab", 0), 0, pages.size() - 1), pages);
         if (Build.VERSION.SDK_INT >= 33) {
             requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 2);
@@ -862,13 +926,18 @@ public class MainActivity extends Activity {
         page.addView(activeCard);
 
         LinearLayout setup = card();
-        setup.addView(sectionHeader(I18n.t("ColorOS セットアップ")));
+        setup.addView(sectionHeader(OsProfile.label(OsProfile.current(this))
+                + I18n.t(" セットアップ")));
         setupStatus = label("", 13.5f, true);
         setup.addView(setupStatus);
         setup.addView(tonalButton(I18n.t("Shizuku権限を与える"), this::grantShizuku));
         setup.addView(tonalButton(I18n.t("電池最適化を無効にする"), this::requestBatteryExemption));
-        setup.addView(tonalButton(I18n.t("自動起動の設定を開く（ColorOS）"),
+        setup.addView(tonalButton(I18n.t("自動起動の設定を開く"),
                 this::openAutoStartSettings));
+        setup.addView(tonalButton(I18n.t("初期セットアップをやり直す"),
+                this::showSetupWizard));
+        setup.addView(label(OsProfile.autostartHint(OsProfile.current(this)),
+                12.5f, true));
         setup.addView(tonalButton(I18n.t("カメラアプリを開く（クイックボタン設定用）"),
                 this::openCameraApp));
         setup.addView(label(
@@ -982,13 +1051,17 @@ public class MainActivity extends Activity {
             {"chord", I18n.t("同時押し（2つ目を押した時点で発火）")},
         };
 
+        String os = OsProfile.current(this);
         for (String[] cat : categories) {
             String catKey = cat[0];
             String catTitle = cat[1];
+            if (!OsProfile.triggerVisible(os, catKey)
+                    && !"chord".equals(catKey)) continue;
             LinearLayout groupCard = card();
             groupCard.addView(sectionHeader(catTitle));
             for (String[] t : Config.TRIGGERS) {
                 if (!catKey.equals(t[2])) continue;
+                if (!OsProfile.triggerVisible(os, t[0], t[2])) continue;
                 groupCard.addView(buildTriggerRow(t[0], Config.triggerLabel(t[0])));
             }
             if ("chord".equals(catKey)) {
@@ -1009,7 +1082,12 @@ public class MainActivity extends Activity {
         learnedCodesLabel = label("", 13.5f, false);
         learn.addView(learnedCodesLabel);
         learn.addView(tonalButton(I18n.t("アクションボタン（Snap Key）を学習"), () -> learn("snap")));
-        learn.addView(tonalButton(I18n.t("カメラコントロールを学習"), () -> learn("camera")));
+        if (OsProfile.cameraControl(OsProfile.current(this))) {
+            learn.addView(tonalButton(I18n.t("カメラコントロールを学習"), () -> learn("camera")));
+        } else {
+            learn.addView(label(I18n.t("このOSではカメラコントロールは無いので、端末固有キーは上の学習でコードを記録してね（アクションキーのコードは実機で確認）。"),
+                    12.5f, true));
+        }
         page.addView(learn);
     }
 
@@ -1704,6 +1782,25 @@ public class MainActivity extends Activity {
     }
 
     private void buildSettings(LinearLayout page) {
+        // Connection mode + OS profile (v0.6.0)
+        LinearLayout connCard = card();
+        connCard.addView(sectionHeader(I18n.t("接続方式・OS")));
+        connCard.addView(label(I18n.t("OSプロファイル：")
+                + OsProfile.label(OsProfile.current(this))
+                + (OsProfile.isManual(this) ? I18n.t("（手動）")
+                        : I18n.t("（自動判定）")), 13.5f, false));
+        connCard.addView(tonalButton(I18n.t("OSプロファイルを切り替える"),
+                this::pickOsProfile));
+        connCard.addView(label(I18n.t("接続方式：")
+                + connectionModeLabel(Config.connectionMode(this)), 13.5f, false));
+        connCard.addView(tonalButton(I18n.t("接続方式を選ぶ（Shizuku / root / ワイヤレス）"),
+                this::pickConnectionMode));
+        connCard.addView(tonalButton(I18n.t("ワイヤレスデバッグでペアリング"),
+                this::showWirelessPairing));
+        connCard.addView(label(I18n.t("rootは再起動後もShizukuなしで戻る。ワイヤレスは端末自身のadbdへペアリングして接続する（PC不要）。"),
+                12.5f, true));
+        page.addView(connCard);
+
         // Language
         LinearLayout langCard = card();
         langCard.addView(sectionHeader(I18n.t("言語")));
@@ -1736,8 +1833,11 @@ public class MainActivity extends Activity {
                 this::pickExcludedAppsDialog));
         page.addView(smartCard);
 
-        // ColorOS wallet hard disable (opt-in, default off)
+        // ColorOS wallet hard disable (opt-in, default off, ColorOS only)
         LinearLayout walletCard = card();
+        if (!OsProfile.walletGuard(OsProfile.current(this))) {
+            walletCard.setVisibility(View.GONE);
+        }
         walletCard.addView(sectionHeader(I18n.t("電源2回押しと中華ウォレット")));
         walletCard.addView(label(
                 I18n.t("電源2回押し／3回押しにアクションを設定していると、発火と同時に")
@@ -1769,6 +1869,8 @@ public class MainActivity extends Activity {
                 I18n.t("検知帯の幅"), "%"));
         navCard.addView(sliderRow("navBandOffsetPct", 0, -30, 30,
                 I18n.t("検知帯の位置ずれ（左右）"), "%"));
+        navCard.addView(filledButton(I18n.t("バー位置を重ねて調整（特別UI）"),
+                this::showBarAdjustUi));
         navCard.addView(switchRow("ctsNavBarOnly", true,
                 I18n.t("かこって検索はナビバー表示中だけ"),
                 I18n.t("ON（既定）だと全画面（ナビバー非表示）ではナビバーからの")
@@ -1911,7 +2013,10 @@ public class MainActivity extends Activity {
         credits.addView(sectionHeader(I18n.t("クレジット")));
         credits.addView(label(
                 "Shizuku（RikkaApps）— Apache License 2.0\n"
-                + "AndroidLiquidGlassView（Donny Yang）— MIT License\n"
+                + "AndroidLiquidGlassView 1.0.5（Donny Yang）— MIT License\n"
+                + "libsu（topjohnwu）— Apache License 2.0\n"
+                + "libadb-android / spake2-android（Muntashir Akon）— Apache License 2.0\n"
+                + "Bouncy Castle — MIT-style License\n"
                 + I18n.t("かこって検索の呼び出し方式は MiCTS（parallelcc、GPL-3.0）の公開情報を参照\n")
                 + I18n.t("Snap Keyのログ検知は SnapKey Mapper（Damien-llado、MIT）の公開情報を参照"),
                 12.5f, true));
@@ -2465,34 +2570,327 @@ public class MainActivity extends Activity {
         }
     }
 
-    // ---- ColorOS autostart guidance ----
+    // ---- v0.6.0: OS profile / connection / setup / bar adjust ----
+
+    private String connectionModeLabel(String mode) {
+        switch (mode) {
+            case "root": return I18n.t("root（libsu）");
+            case "wireless": return I18n.t("ワイヤレスデバッグ（自己接続）");
+            default: return "Shizuku";
+        }
+    }
+
+    private void pickOsProfile() {
+        String[] ids = {"auto", OsProfile.COLOROS, OsProfile.ORIGINOS,
+                OsProfile.HYPEROS, OsProfile.GENERIC};
+        String[] labels = new String[ids.length];
+        labels[0] = I18n.t("自動判定（現在：")
+                + OsProfile.label(OsProfile.detect()) + "）";
+        for (int i = 1; i < ids.length; i++) labels[i] = OsProfile.label(ids[i]);
+        new AlertDialog.Builder(this)
+                .setTitle(I18n.t("OSプロファイル"))
+                .setItems(labels, (d, which) -> {
+                    prefs.edit().putString("osProfile", ids[which]).apply();
+                    WatchService.push(this);
+                    toast(OsProfile.label(OsProfile.current(this)));
+                    recreate();
+                })
+                .setNegativeButton(I18n.t("キャンセル"), null)
+                .show();
+    }
+
+    private void pickConnectionMode() {
+        String[] ids = {"shizuku", "root", "wireless"};
+        String[] labels = new String[ids.length];
+        for (int i = 0; i < ids.length; i++) {
+            labels[i] = connectionModeLabel(ids[i]);
+        }
+        new AlertDialog.Builder(this)
+                .setTitle(I18n.t("接続方式"))
+                .setItems(labels, (d, which) -> {
+                    prefs.edit().putString("connectionMode", ids[which]).apply();
+                    if (WatchService.running) {
+                        WatchService.send(this, WatchService.ACTION_STOP);
+                        handler.postDelayed(() ->
+                                WatchService.send(this, WatchService.ACTION_START),
+                                800);
+                    }
+                    toast(connectionModeLabel(ids[which]));
+                    recreate();
+                })
+                .setNegativeButton(I18n.t("キャンセル"), null)
+                .show();
+    }
+
+    private void showWirelessPairing() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(8), dp(20), dp(8));
+        box.addView(label(I18n.t("開発者オプション → ワイヤレスデバッグ →「ペア設定コードによるデバイスのペア設定」を開いて、表示されたポートと6桁コードを入れてね。画面は開いたままにしてね。"),
+                13f, true));
+        EditText port = new EditText(this);
+        port.setHint(I18n.t("ペアリング用ポート"));
+        port.setInputType(InputType.TYPE_CLASS_NUMBER);
+        box.addView(port);
+        EditText code = new EditText(this);
+        code.setHint(I18n.t("6桁コード"));
+        code.setInputType(InputType.TYPE_CLASS_NUMBER);
+        box.addView(code);
+        new AlertDialog.Builder(this)
+                .setTitle(I18n.t("ワイヤレスデバッグでペアリング"))
+                .setView(box)
+                .setPositiveButton(I18n.t("ペアリング"), (d, w) -> {
+                    int p;
+                    try { p = Integer.parseInt(port.getText().toString().trim()); }
+                    catch (Exception e) { toast(I18n.t("ポートを入れてね")); return; }
+                    String cd = code.getText().toString().trim();
+                    toast(I18n.t("ペアリング中…"));
+                    new Thread(() -> {
+                        try {
+                            boolean ok = WirelessAdb.pair(this, p, cd);
+                            handler.post(() -> {
+                                if (ok) {
+                                    WirelessAdb.markPaired(this);
+                                    prefs.edit().putString(
+                                            "connectionMode", "wireless").apply();
+                                    toast(I18n.t("ペアリングできた。接続方式をワイヤレスにしたよ"));
+                                    recreate();
+                                } else {
+                                    toast(I18n.t("ペアリングできなかった（コードとポートを確認）"));
+                                }
+                            });
+                        } catch (Throwable t) {
+                            handler.post(() -> toast(
+                                    I18n.t("ペアリング失敗: ") + t.getMessage()));
+                        }
+                    }).start();
+                })
+                .setNegativeButton(I18n.t("キャンセル"), null)
+                .show();
+    }
+
+    /** Initial setup wizard (first launch + re-runnable). */
+    private void showSetupWizard() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(12), dp(20), dp(12));
+        TextView head = label("ColorKeys", 20f, false);
+        head.setTypeface(Typeface.DEFAULT_BOLD);
+        box.addView(head);
+        box.addView(label(I18n.t("検出されたOS：")
+                + OsProfile.label(OsProfile.detect())
+                + "（" + Build.MANUFACTURER + " " + Build.MODEL + "）", 13.5f, true));
+        box.addView(label(I18n.t("接続方式：")
+                + connectionModeLabel(Config.connectionMode(this)), 13.5f, true));
+        box.addView(tonalButton(I18n.t("OSプロファイルを確認・変更"),
+                this::pickOsProfile));
+        box.addView(tonalButton(I18n.t("接続方式を選ぶ（Shizuku / root / ワイヤレス）"),
+                this::pickConnectionMode));
+        box.addView(tonalButton(I18n.t("Shizuku権限を与える"), this::grantShizuku));
+        box.addView(tonalButton(I18n.t("ワイヤレスデバッグでペアリング"),
+                this::showWirelessPairing));
+        box.addView(tonalButton(I18n.t("電池最適化を無効にする"),
+                this::requestBatteryExemption));
+        box.addView(tonalButton(I18n.t("自動起動の設定を開く"),
+                this::openAutoStartSettings));
+        box.addView(label(OsProfile.autostartHint(OsProfile.current(this)),
+                12.5f, true));
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setView(glassWrap(box, 24))
+                .setPositiveButton(I18n.t("完了"), (d, w) -> {
+                    prefs.edit().putBoolean("setupDone", true).apply();
+                    render();
+                })
+                .setNegativeButton(I18n.t("あとで"), (d, w) ->
+                        prefs.edit().putBoolean("setupDone", true).apply())
+                .create();
+        dialog.show();
+    }
+
+    /**
+     * Bar-position special UI (v0.6.0): draws the detection band over
+     * a phone-outline preview at the real bottom edge (and, when the
+     * overlay permission is granted, as a translucent overlay on the
+     * actual navigation bar) while the three sliders move.
+     */
+    private void showBarAdjustUi() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(12), dp(20), dp(12));
+        box.addView(label(I18n.t("下の帯が検知範囲。実際のナビバーに重ねて確認したいときは「実画面に重ねる」を押してね（オーバーレイ許可が必要）。"),
+                13f, true));
+        final int[] vals = {
+            prefs.getInt("navBandDepthScale", 100),
+            prefs.getInt("navBandWidthPct", 60),
+            prefs.getInt("navBandOffsetPct", 0),
+        };
+        View preview = new View(this) {
+            @Override protected void onDraw(Canvas canvas) {
+                super.onDraw(canvas);
+                int w = getWidth(), h = getHeight();
+                Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                // phone outline
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(dp(2));
+                paint.setColor(alpha(pal.outline, 200));
+                canvas.drawRoundRect(new RectF(dp(6), dp(6), w - dp(6), h - dp(6)),
+                        dp(18), dp(18), paint);
+                // nav bar strip (bottom ~7% like a gesture bar area)
+                float barH = h * 0.07f;
+                paint.setStyle(Paint.Style.FILL);
+                paint.setColor(alpha(pal.cardAlt, 255));
+                canvas.drawRect(dp(6), h - dp(6) - barH, w - dp(6), h - dp(6), paint);
+                // gesture pill
+                paint.setColor(alpha(pal.textSub, 180));
+                float pillW = w * 0.32f;
+                canvas.drawRoundRect(new RectF((w - pillW) / 2f,
+                        h - dp(6) - barH / 2f - dp(2),
+                        (w + pillW) / 2f, h - dp(6) - barH / 2f + dp(2)),
+                        dp(2), dp(2), paint);
+                // detection band
+                float depth = barH * (vals[0] / 100f);
+                float halfW = (vals[1] / 200f) * w;
+                float centre = w * (0.50f + vals[2] / 100f);
+                paint.setColor(alpha(pal.primary, 110));
+                canvas.drawRect(centre - halfW, h - dp(6) - depth,
+                        centre + halfW, h - dp(6), paint);
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(dp(2));
+                paint.setColor(pal.primary);
+                canvas.drawRect(centre - halfW, h - dp(6) - depth,
+                        centre + halfW, h - dp(6), paint);
+            }
+        };
+        preview.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(300)));
+        box.addView(preview);
+        String[] names = {I18n.t("検知帯の奥行き"), I18n.t("検知帯の幅"),
+                I18n.t("検知帯の位置ずれ（左右）")};
+        String[] keys = {"navBandDepthScale", "navBandWidthPct", "navBandOffsetPct"};
+        int[][] ranges = {{50, 250}, {20, 100}, {-30, 30}};
+        for (int i = 0; i < 3; i++) {
+            final int idx = i;
+            TextView tv = label(names[i] + "：" + vals[i] + "%", 14f, false);
+            box.addView(tv);
+            SeekBar sb = new SeekBar(this);
+            sb.setMax(ranges[i][1] - ranges[i][0]);
+            sb.setProgress(vals[i] - ranges[i][0]);
+            sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                @Override public void onProgressChanged(SeekBar s, int p,
+                                                        boolean fromUser) {
+                    vals[idx] = ranges[idx][0] + p;
+                    tv.setText(names[idx] + "：" + vals[idx] + "%");
+                    preview.invalidate();
+                    updateBarOverlay(vals);
+                }
+                @Override public void onStartTrackingTouch(SeekBar s) {}
+                @Override public void onStopTrackingTouch(SeekBar s) {
+                    prefs.edit().putInt(keys[idx], vals[idx]).apply();
+                    WatchService.push(MainActivity.this);
+                }
+            });
+            box.addView(sb);
+        }
+        box.addView(tonalButton(I18n.t("実画面に重ねる（オーバーレイ）"), () -> {
+            if (!Settings.canDrawOverlays(this)) {
+                try {
+                    startActivity(new Intent(
+                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            Uri.parse("package:" + getPackageName())));
+                    toast(I18n.t("オーバーレイを許可してからもう一度押してね"));
+                } catch (Exception e) {
+                    toast(I18n.t("設定を開けなかった"));
+                }
+                return;
+            }
+            toggleBarOverlay(vals);
+        }));
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(I18n.t("バー位置調整"))
+                .setView(new ScrollView(this) {{ addView(glassWrap(box, 24)); }})
+                .setPositiveButton(I18n.t("完了"), (d, w) -> {
+                    for (int i = 0; i < 3; i++) {
+                        prefs.edit().putInt(keys[i], vals[i]).apply();
+                    }
+                    WatchService.push(this);
+                    removeBarOverlay();
+                    recreate();
+                })
+                .setOnDismissListener(d -> removeBarOverlay())
+                .create();
+        dialog.show();
+    }
+
+    private View barOverlay;
+    private int[] barOverlayVals;
+
+    private void toggleBarOverlay(int[] vals) {
+        if (barOverlay != null) { removeBarOverlay(); return; }
+        barOverlayVals = vals.clone();
+        View v = new View(this) {
+            @Override protected void onDraw(Canvas canvas) {
+                super.onDraw(canvas);
+                int w = getWidth(), h = getHeight();
+                Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                float barH = h;
+                float depth = barH * (barOverlayVals[0] / 100f);
+                float halfW = (barOverlayVals[1] / 200f) * w;
+                float centre = w * (0.50f + barOverlayVals[2] / 100f);
+                paint.setStyle(Paint.Style.FILL);
+                paint.setColor(alpha(pal.primary, 90));
+                canvas.drawRect(centre - halfW, h - depth,
+                        centre + halfW, h, paint);
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(dp(2));
+                paint.setColor(pal.primary);
+                canvas.drawRect(centre - halfW, h - depth,
+                        centre + halfW, h, paint);
+            }
+        };
+        android.view.WindowManager wm = getSystemService(
+                android.view.WindowManager.class);
+        if (wm == null) return;
+        android.view.WindowManager.LayoutParams lp =
+                new android.view.WindowManager.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(64),
+                        android.view.WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                        android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                                | android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                                | android.view.WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                        android.graphics.PixelFormat.TRANSLUCENT);
+        lp.gravity = Gravity.BOTTOM;
+        try {
+            wm.addView(v, lp);
+            barOverlay = v;
+            toast(I18n.t("検知帯を実画面の下端に重ねたよ（もう一度押すと消える）"));
+        } catch (Throwable t) {
+            toast(I18n.t("オーバーレイを出せなかった: ") + t.getMessage());
+        }
+    }
+
+    private void updateBarOverlay(int[] vals) {
+        if (barOverlay == null) return;
+        barOverlayVals = vals.clone();
+        barOverlay.invalidate();
+    }
+
+    private void removeBarOverlay() {
+        if (barOverlay == null) return;
+        try {
+            android.view.WindowManager wm = getSystemService(
+                    android.view.WindowManager.class);
+            if (wm != null) wm.removeView(barOverlay);
+        } catch (Throwable ignored) {}
+        barOverlay = null;
+    }
+
+    // ---- autostart guidance (per OS profile) ----
 
     private void openAutoStartSettings() {
-        String[][] candidates = {
-            {"com.coloros.safecenter",
-             "com.coloros.safecenter.permission.startup.StartupAppListActivity"},
-            {"com.coloros.safecenter",
-             "com.coloros.safecenter.startupapp.StartupAppListActivity"},
-            {"com.oppo.safe",
-             "com.oppo.safe.permission.startup.StartupAppListActivity"},
-            {"com.coloros.privacypermissionsentry",
-             "com.coloros.privacypermissionsentry.PermissionTopActivity"},
-        };
-        for (String[] c : candidates) {
-            try {
-                Intent i = new Intent();
-                i.setClassName(c[0], c[1]);
-                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                startActivity(i);
-                toast(I18n.t("ColorKeysの自動起動を許可してね"));
-                return;
-            } catch (Exception ignored) {}
-        }
-        try {
-            startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                    Uri.parse("package:" + getPackageName())));
-            toast(I18n.t("アプリ情報から自動起動／電池の設定を確認してね"));
-        } catch (Exception ignored) {}
+        boolean opened = OsProfile.openAutostart(this,
+                OsProfile.current(this));
+        toast(opened ? I18n.t("ColorKeysの自動起動を許可してね")
+                : I18n.t("アプリ情報から自動起動／電池の設定を確認してね"));
     }
 
     // ---- actions ----
@@ -2512,7 +2910,8 @@ public class MainActivity extends Activity {
     private void toggleRunning() {
         if (WatchService.running || WatchService.waiting) {
             WatchService.send(this, WatchService.ACTION_STOP);
-        } else if (shizukuUp() && !shizukuGranted()) {
+        } else if ("shizuku".equals(Config.connectionMode(this))
+                && shizukuUp() && !shizukuGranted()) {
             startAfterGrant = true;
             try { Shizuku.requestPermission(1); } catch (Throwable t) {
                 startAfterGrant = false;
@@ -2520,7 +2919,9 @@ public class MainActivity extends Activity {
             }
         } else {
             WatchService.send(this, WatchService.ACTION_START);
-            if (!shizukuUp()) toast(I18n.t("Shizukuの検知を待っている…（起動してなければ先に起動してね）"));
+            if ("shizuku".equals(Config.connectionMode(this)) && !shizukuUp()) {
+                toast(I18n.t("Shizukuの検知を待っている…（起動してなければ先に起動してね）"));
+            }
         }
         handler.postDelayed(this::render, 400);
     }

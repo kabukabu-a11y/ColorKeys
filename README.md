@@ -17,6 +17,18 @@ The UI is available in Japanese and English (Settings → Language).
 > fully work. Shizuku is required; allowing auto-start and exempting the
 > app from battery optimization in ColorOS settings is recommended.
 
+v0.6.0: multi-OS profiles (ColorOS / OriginOS / HyperOS, auto-detected
+at setup, switchable from the header badge; wallet guard and
+camera-control are ColorOS-only, autostart guidance is per-OS);
+connection modes beyond Shizuku -- root (libsu) and wireless
+debugging self-connection (pair with this device's own adbd, no PC);
+initial setup wizard; nav-bar band adjustment special UI with a
+preview and an optional on-screen overlay of the real detection
+band; liquid glass widened (AndroidLiquidGlassView 1.0.5, full
+refraction/dispersion treatment on Android 17+, translucent fallback
+below API 33). OriginOS/HyperOS autostart screens and the wireless
+mode are not yet verified on a real device.
+
 v0.5.1: power-menu reliability fix. Firing waits until the physical
 Power/Volume keys are released (up to 900 ms, then 100 ms settle)
 so the synthetic event does not collide with a held chord, and
@@ -310,6 +322,30 @@ ColorOS向けのShizukuアプリ。ナビバー長押し・2回押し、電源�
     `input keyevent --longpress 26` 等へフォールバックする。
     マクロ内・テスト実行（app側）も同じ経路。実機未検証。
 
+- v0.6.0:
+  - マルチOS対応：ColorOS / OriginOS / HyperOS のOSプロファイル。
+    初期セットアップでメーカー／ROMプロパティから自動判定し、
+    左上のバッジから手動切替も可。中華ウォレット見張りと
+    カメラコントロール排他取得はColorOSのみ。OriginOS/HyperOSでは
+    カメラ／Snap系トリガーを非表示にし、端末固有キーは学習で
+    コードを記録する受け口を用意（アクションキーのコードは実機確認）。
+    自動起動誘導はOS別候補画面（vivo: BgStartUpManagerActivity等、
+    Xiaomi: AutoStartManagementActivity等。いずれも実機未検証、
+    開けなければアプリ情報へフォールバック。状態の読み取り・
+    プログラムON化はどのROMでも不可）。
+  - 接続方式の追加：Shizukuに加え root（libsu RootService、
+    再起動後もShizuku不要）とワイヤレスデバッグ自己接続
+    （libadb-androidで端末自身のadbdへペアリング→shellデーモン
+    起動、PC不要）。実機未検証。
+  - 初期セットアップ画面（初回起動時。OS判定結果の確認、接続方式
+    選択、権限・自動起動案内。設定からやり直し可）。
+  - バー位置調整の特別UI：検知帯をプレビューに重ねて表示しながら
+    スライダー調整。オーバーレイ許可時は実画面の下端にも重ねられる。
+  - ガラス適応拡大：AndroidLiquidGlassView 1.0.5へ更新。
+    Android 17以降は屈折・色散を強めた正式対応、API 33未満は
+    半透明サーフェスへフォールバック。カードは半透明ガラス調、
+    ナビピル／ダイアログ／セットアップ／バー調整は実ガラス。
+
 ## クレジット / ライセンス
 
 できるものはOSSから拾い、ライセンスを確認して使っている。
@@ -317,7 +353,10 @@ ColorOS向けのShizukuアプリ。ナビバー長押し・2回押し、電源�
 | もの | 出所 | ライセンス | 使い方 |
 |---|---|---|---|
 | Shizuku API/Provider | RikkaApps/Shizuku | Apache-2.0 | ライブラリ同梱 |
-| AndroidLiquidGlassView | QmDeve（Donny Yang） | MIT | ライブラリ同梱（ガラスピル） |
+| AndroidLiquidGlassView 1.0.5 | QmDeve（Donny Yang） | MIT | ライブラリ同梱（ガラスUI） |
+| libsu 5.2.2 | topjohnwu | Apache-2.0 | ライブラリ同梱（rootモード） |
+| libadb-android 3.1.1 / spake2-android | MuntashirAkon | Apache-2.0（デュアルライセンスのApache側） | ライブラリ同梱（ワイヤレス接続） |
+| Bouncy Castle | Legion of the Bouncy Castle | MIT-style | ライブラリ同梱（ペアリング暗号） |
 | かこって検索の呼び出し方式 | parallelcc/MiCTS | GPL-3.0 | 公開情報（方式・パラメータ）の参照のみ。コードは含まない |
 | Snap Keyのログ検知（KEYCODE_ACTION_BUTTON_CLICK / scan 735） | Damien-llado/snapkey-mapper | MIT | 公開情報の参照のみ |
 | UI | OriginOS-MEMC（自作） | — | 移植 |

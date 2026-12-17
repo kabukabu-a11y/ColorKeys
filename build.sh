@@ -21,7 +21,7 @@ done
 # Without aidl the app crashes at startup as soon as the Shizuku manager
 # delivers the binder (Shizuku.onBinderReceived -> IShizukuService$Stub
 # -> NoClassDefFoundError). All four are 13.1.5 from Maven Central.
-DEPS_CP="$OUT/deps/shizuku-api/classes.jar:$OUT/deps/shizuku-provider/classes.jar:$OUT/deps/shizuku-aidl/classes.jar:$OUT/deps/shizuku-shared/classes.jar:$OUT/deps/liquidglass/classes.jar"
+DEPS_CP="$OUT/deps/shizuku-api/classes.jar:$OUT/deps/shizuku-provider/classes.jar:$OUT/deps/shizuku-aidl/classes.jar:$OUT/deps/shizuku-shared/classes.jar:$OUT/deps/liquidglass/classes.jar:$OUT/deps/libsu-core/classes.jar:$OUT/deps/libsu-service/classes.jar:$OUT/deps/libadb/classes.jar:$OUT/deps/spake2/classes.jar:deps/bcprov.jar:deps/bcpkix.jar:deps/bcutil.jar"
 
 # AIDL
 "$BT/aidl" -Iapp/src/main/aidl -o"$OUT/gen" \
@@ -34,7 +34,7 @@ DEPS_CP="$OUT/deps/shizuku-api/classes.jar:$OUT/deps/shizuku-provider/classes.ja
 "$BT/aapt2" link -I "$ANDROID_JAR" \
   --manifest app/src/main/AndroidManifest.xml \
   --java "$OUT/gen" \
-  --version-code 22 --version-name 0.5.1 \
+  --version-code 23 --version-name 0.6.0 \
   -o "$OUT/unsigned.apk" "$OUT/res.zip"
 
 # Regression guard: AAR manifests are NOT merged by this manual build.
@@ -78,7 +78,14 @@ javac -g:none -source 8 -target 8 -encoding UTF-8 \
   "$OUT/deps/shizuku-provider/classes.jar" \
   "$OUT/deps/shizuku-aidl/classes.jar" \
   "$OUT/deps/shizuku-shared/classes.jar" \
-  "$OUT/deps/liquidglass/classes.jar"
+  "$OUT/deps/liquidglass/classes.jar" \
+  "$OUT/deps/libsu-core/classes.jar" \
+  "$OUT/deps/libsu-service/classes.jar" \
+  "$OUT/deps/libadb/classes.jar" \
+  "$OUT/deps/spake2/classes.jar" \
+  "deps/bcprov.jar" \
+  "deps/bcpkix.jar" \
+  "deps/bcutil.jar"
 
 # Regression guard: every non-framework class referenced by the dex must
 # actually be defined in it. This is what bit v0.3.1: the dex referenced
@@ -86,9 +93,14 @@ javac -g:none -source 8 -target 8 -encoding UTF-8 \
 # app died with NoClassDefFoundError the moment the binder arrived.
 DEFINED=$("$BT/dexdump" "$OUT/dex/classes.dex" 2>/dev/null \
   | awk -F"'" '/Class descriptor/{print $2}' | sort -u)
-REFS=$(strings "$OUT/dex/classes.dex" | grep -oE 'L[a-zA-Z0-9_/$]+;' | sort -u)
+REFS=$(strings "$OUT/dex/classes.dex" | grep -oE 'L[a-zA-Z0-9_$]+(/[a-zA-Z0-9_$]+)+;' | sort -u)
 MISSING=$(comm -23 <(echo "$REFS") <(echo "$DEFINED") \
-  | grep -vE '^L(android|java|javax|kotlin|dalvik|sun|jdk|org/xml|org/json|org/w3c|com/android)' || true)
+  | grep -vE '^L(android|java|javax|kotlin|dalvik|sun|jdk|org/xml|org/json|org/w3c|com/android)' \
+  | grep -vE '^(LL|Lorg/bouncycastle/)' || true)
+# BouncyCastle (wireless pairing) ships string references to optional
+# classes it does not bundle; those are not load-time references, so
+# they are excluded from this guard. Our own + Shizuku/libsu/libadb
+# classes remain fully checked.
 if [ -n "$MISSING" ]; then
   echo "ERROR: classes referenced but not defined in dex:" >&2
   echo "$MISSING" >&2
@@ -98,6 +110,13 @@ fi
 # package
 cp "$OUT/unsigned.apk" "$OUT/app.apk"
 (cd "$OUT/dex" && zip -q ../app.apk classes.dex)
+# libsu RootService needs its bootstrap jar as an asset; spake2
+# (wireless pairing) needs its native libs. The manual build does
+# not merge AAR assets/jni, so add them by hand.
+mkdir -p "$OUT/pkg/assets" "$OUT/pkg/lib"
+(cd "$OUT/pkg" && unzip -oq ../../deps/libsu-service.aar assets/main.jar)
+(cd "$OUT/pkg" && unzip -oq ../../deps/spake2.aar 'jni/*' && mv jni/* lib/ && rmdir jni)
+(cd "$OUT/pkg" && zip -qr ../app.apk assets lib)
 "$BT/zipalign" -f 4 "$OUT/app.apk" "$OUT/aligned.apk"
 
 # sign with a local key (created once, kept out of the project/repo;
@@ -117,6 +136,6 @@ fi
 mkdir -p "$HOME/workspace/your_files"
 "$BT/apksigner" sign --ks "$KS" --ks-key-alias colorkeys \
   --ks-pass "pass:$KS_PASS" --key-pass "pass:$KS_PASS" \
-  --out "$HOME/workspace/your_files/ColorKeys-0.5.1.apk" "$OUT/aligned.apk"
-"$BT/apksigner" verify --print-certs "$HOME/workspace/your_files/ColorKeys-0.5.1.apk" | head -3
-ls -la "$HOME/workspace/your_files/ColorKeys-0.5.1.apk"
+  --out "$HOME/workspace/your_files/ColorKeys-0.6.0.apk" "$OUT/aligned.apk"
+"$BT/apksigner" verify --print-certs "$HOME/workspace/your_files/ColorKeys-0.6.0.apk" | head -3
+ls -la "$HOME/workspace/your_files/ColorKeys-0.6.0.apk"

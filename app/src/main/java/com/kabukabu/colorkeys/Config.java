@@ -149,7 +149,26 @@ final class Config {
     }
 
     static String action(Context c, String trigger) {
-        return prefs(c).getString("action_" + trigger, defaultAction(trigger));
+        return prefs(c).getString("action_" + trigger, defaultAction(c, trigger));
+    }
+
+    /** Per-OS default assignment (v0.6.0): triggers that do not exist
+     *  on the profile (snap/camera off ColorOS) default to none;
+     *  saved assignments are never overwritten. */
+    static String defaultAction(Context c, String trigger) {
+        String os = OsProfile.current(c);
+        if ((trigger.startsWith("snap_") || trigger.startsWith("camera_")
+                || trigger.startsWith("chord_snap")
+                || trigger.contains("_camera"))
+                && !OsProfile.cameraControl(os)) {
+            return "none";
+        }
+        return defaultAction(trigger);
+    }
+
+    static String connectionMode(Context c) {
+        String v = prefs(c).getString("connectionMode", "shizuku");
+        return ("root".equals(v) || "wireless".equals(v)) ? v : "shizuku";
     }
 
     static boolean enabled(Context c, String trigger) {
@@ -398,6 +417,16 @@ final class Config {
             case "screenOffKeys": return v instanceof Boolean ? v : null;
             case "customAppPkg":
             case "customAppLabel": return v instanceof String ? v : null;
+            case "osProfile":
+                return ("auto".equals(v) || OsProfile.COLOROS.equals(v)
+                        || OsProfile.ORIGINOS.equals(v)
+                        || OsProfile.HYPEROS.equals(v)
+                        || OsProfile.GENERIC.equals(v)) ? v : null;
+            case "connectionMode":
+                return ("shizuku".equals(v) || "root".equals(v)
+                        || "wireless".equals(v)) ? v : null;
+            case "setupDone":
+                return v instanceof Boolean ? v : null;
             case "language":
                 return ("system".equals(v) || "ja".equals(v) || "en".equals(v)) ? v : null;
             case "mediaTargetPkg":
@@ -515,6 +544,9 @@ final class Config {
             // Circle to Search from the nav bar only while the nav
             // bar is visible (default on since v0.5.0; see README).
             o.put("ctsNavBarOnly", p.getBoolean("ctsNavBarOnly", true));
+            // OS profile (v0.6.0): shell side gates the CN wallet
+            // guard / camera grab on this.
+            o.put("osProfile", OsProfile.current(c));
             // Tri-state: only send a value once the user has touched
             // the toggle, so a fresh install never enables/disables
             // the ColorOS wallet package on its own.

@@ -13,6 +13,14 @@
     <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <!-- Wireless-debugging self-connection talks to this device's own
+         adbd over loopback/mDNS (v0.6.0). -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <!-- Optional: draw the nav-bar detection band over the real bar
+         while adjusting it (special UI, v0.6.0). -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <!-- The manual aapt2 build does not merge AAR manifests, so the two
          declarations the shizuku-provider AAR normally contributes must
          live here. Without API_V23 the Shizuku manager never discovers
@@ -55,6 +63,8 @@
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Watches hardware keys and the navigation bar via Shizuku to run user-assigned actions." />
         </service>
+        <!-- Root mode service (libsu RootService, v0.6.0) -->
+        <service android:name=".RootKeyService" android:exported="false" />
         <service
             android:name=".ColorKeysTileService"
             android:label="ColorKeys"

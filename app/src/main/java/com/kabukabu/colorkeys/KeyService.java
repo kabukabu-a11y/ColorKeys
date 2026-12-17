@@ -83,6 +83,9 @@ public class KeyService extends IKeyService.Stub {
     private volatile int navBandOffsetPct = 0;
     // CTS from the nav bar only while the nav bar is visible.
     private volatile boolean ctsNavBarOnly = true;
+    // OS profile pushed from the app (v0.6.0). Default coloros keeps
+    // pre-v0.6.0 behaviour until the first configure arrives.
+    private volatile String osProfile = OsProfile.COLOROS;
     private volatile Set<String> excludedPkgs = Collections.emptySet();
     private volatile JSONObject actions = new JSONObject();
     private volatile JSONObject appOverrides = new JSONObject();
@@ -303,6 +306,7 @@ public class KeyService extends IKeyService.Stub {
             navBandWidthPct = clamp(o.optInt("navBandWidthPct", navBandWidthPct), 20, 100);
             navBandOffsetPct = clamp(o.optInt("navBandOffsetPct", navBandOffsetPct), -30, 30);
             ctsNavBarOnly = o.optBoolean("ctsNavBarOnly", ctsNavBarOnly);
+            osProfile = o.optString("osProfile", osProfile);
             if (o.has("excludedPkgs")) {
                 JSONArray arr = o.getJSONArray("excludedPkgs");
                 Set<String> set = new HashSet<>();
@@ -327,7 +331,9 @@ public class KeyService extends IKeyService.Stub {
             // Tri-state: absent/null = toggle never touched, do not
             // touch the package (unless this process disabled it and
             // the setting vanished via import/reset, then re-enable).
-            if (o.has("disableCnWallet") && !o.isNull("disableCnWallet")) {
+            if (!OsProfile.walletGuard(osProfile)) {
+                // Non-ColorOS: never touch the wallet package.
+            } else if (o.has("disableCnWallet") && !o.isNull("disableCnWallet")) {
                 syncCnWallet(o.optBoolean("disableCnWallet", false));
             } else if (Boolean.TRUE.equals(cnWalletApplied)) {
                 syncCnWallet(false);
@@ -1158,7 +1164,8 @@ public class KeyService extends IKeyService.Stub {
     }
 
     private void syncCameraGrabLocked() {
-        boolean assignedCam = cameraTriggerAssigned();
+        boolean assignedCam = cameraTriggerAssigned()
+                && OsProfile.cameraControl(osProfile);
         boolean want = alive && assignedCam && screenInteractive;
         // Find the device carrying the camera code. On the target
         // device this is the same node as power/volume/home/Snap
@@ -3320,6 +3327,7 @@ public class KeyService extends IKeyService.Stub {
      *  (screen off) is untouched. */
     private void startWalletGuard(String triggerId, String action,
                                     long pressAt) {
+        if (!OsProfile.walletGuard(osProfile)) return;
         if (walletIntended(triggerId, action)) {
             log("wallet guard skipped (wallet-intended) trigger=" + triggerId
                     + " action=" + action);

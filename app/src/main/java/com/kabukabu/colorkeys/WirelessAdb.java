@@ -1,0 +1,332 @@
+package com.kabukabu.colorkeys;
+
+import android.content.Context;
+import android.net.LocalSocket;
+import android.net.LocalSocketAddress;
+import android.os.RemoteException;
+import android.util.Base64;
+import io.github.muntashirakon.adb.AbsAdbConnectionManager;
+import io.github.muntashirakon.adb.AdbStream;
+import java.io.BufferedReader;
+import java.io.ByteArrayInputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStreamWriter;
+import java.io.Writer;
+import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyFactory;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.PrivateKey;
+import java.security.cert.Certificate;
+import java.security.cert.CertificateFactory;
+import java.security.spec.PKCS8EncodedKeySpec;
+import java.util.Date;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
+import org.bouncycastle.asn1.x500.X500Name;
+import org.bouncycastle.asn1.x509.SubjectPublicKeyInfo;
+import org.bouncycastle.cert.X509CertificateHolder;
+import org.bouncycastle.cert.X509v3CertificateBuilder;
+import org.bouncycastle.operator.ContentSigner;
+import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder;
+import org.json.JSONObject;
+
+/**
+ * Wireless-debugging self-connection (v0.6.0): pair with this
+ * device's own adbd (6-digit code, SPAKE2 via libadb-android,
+ * Apache-2.0 grant of the dual licence), connect over TLS, launch
+ * ShellMain as shell, then talk to it over an abstract socket.
+ * No Shizuku and no PC needed after pairing; the pairing key is
+ * kept in app-private prefs.
+ */
+final class WirelessAdb {
+    private WirelessAdb() {}
+
+    private static Manager manager;
+
+    private static final class Manager extends AbsAdbConnectionManager {
+        private final PrivateKey privateKey;
+        private final Certificate certificate;
+
+        Manager(PrivateKey k, Certificate c) {
+            privateKey = k;
+            certificate = c;
+            setApi(android.os.Build.VERSION.SDK_INT);
+        }
+
+        @Override protected PrivateKey getPrivateKey() { return privateKey; }
+        @Override protected Certificate getCertificate() { return certificate; }
+        @Override protected String getDeviceName() { return "ColorKeys"; }
+    }
+
+    private static Manager manager(Context c) throws Exception {
+        if (manager != null) return manager;
+        android.content.SharedPreferences p = Config.prefs(c);
+        String keyB64 = p.getString("adbPrivateKey", "");
+        String certB64 = p.getString("adbCertificate", "");
+        PrivateKey key;
+        Certificate cert;
+        if (keyB64 == null || keyB64.isEmpty()
+                || certB64 == null || certB64.isEmpty()) {
+            KeyPairGenerator gen = KeyPairGenerator.getInstance("RSA");
+            gen.initialize(2048);
+            KeyPair pair = gen.generateKeyPair();
+            key = pair.getPrivate();
+            Date from = new Date(System.currentTimeMillis() - 86400000L);
+            Date to = new Date(System.currentTimeMillis()
+                    + 10L * 365 * 86400000L);
+            X509v3CertificateBuilder builder = new X509v3CertificateBuilder(
+                    new X500Name("CN=ColorKeys"),
+                    BigInteger.valueOf(System.currentTimeMillis()),
+                    from, to, new X500Name("CN=ColorKeys"),
+                    SubjectPublicKeyInfo.getInstance(pair.getPublic().getEncoded()));
+            ContentSigner signer = new JcaContentSignerBuilder("SHA256withRSA")
+                    .build(key);
+            X509CertificateHolder holder = builder.build(signer);
+            cert = CertificateFactory.getInstance("X.509")
+                    .generateCertificate(new ByteArrayInputStream(holder.getEncoded()));
+            p.edit()
+                    .putString("adbPrivateKey", Base64.encodeToString(
+                            key.getEncoded(), Base64.NO_WRAP))
+                    .putString("adbCertificate", Base64.encodeToString(
+                            cert.getEncoded(), Base64.NO_WRAP))
+                    .apply();
+        } else {
+            key = KeyFactory.getInstance("RSA").generatePrivate(
+                    new PKCS8EncodedKeySpec(Base64.decode(keyB64, Base64.NO_WRAP)));
+            cert = CertificateFactory.getInstance("X.509")
+                    .generateCertificate(new ByteArrayInputStream(
+                            Base64.decode(certB64, Base64.NO_WRAP)));
+        }
+        manager = new Manager(key, cert);
+        return manager;
+    }
+
+    /** Pairing with the 6-digit code shown in wireless debugging. */
+    static boolean pair(Context c, int port, String code) throws Exception {
+        return manager(c).pair(port, code);
+    }
+
+    static boolean isPaired(Context c) {
+        return Config.prefs(c).getBoolean("adbPaired", false);
+    }
+
+    static void markPaired(Context c) {
+        Config.prefs(c).edit().putBoolean("adbPaired", true).apply();
+    }
+
+    /**
+     * Connects to adbd (mDNS auto-discovery), launches ShellMain if
+     * its socket is not answering, and returns a proxy IKeyService.
+     * Blocking; call off the main thread.
+     */
+    static IKeyService connectAndLaunch(Context c) throws Exception {
+        Manager m = manager(c);
+        if (!m.isConnected()) {
+            boolean ok = m.autoConnect(c, 15000);
+            if (!ok) throw new IllegalStateException("adb autoConnect failed");
+        }
+        // Launch the daemon unless it is already up.
+        try {
+            return new Proxy(c);
+        } catch (Throwable notUp) {
+            String apk = c.getApplicationInfo().sourceDir;
+            String cmd = "CLASSPATH=" + apk
+                    + " app_process /system/bin "
+                    + "com.kabukabu.colorkeys.ShellMain"
+                    + " >/dev/null 2>&1 &";
+            AdbStream stream = m.openStream("shell:" + cmd);
+            try { stream.close(); } catch (Throwable ignored) {}
+            long deadline = System.currentTimeMillis() + 10000;
+            Throwable last = notUp;
+            while (System.currentTimeMillis() < deadline) {
+                Thread.sleep(400);
+                try {
+                    return new Proxy(c);
+                } catch (Throwable t) {
+                    last = t;
+                }
+            }
+            throw new IllegalStateException("ShellMain did not start: " + last);
+        }
+    }
+
+    /** IKeyService over the abstract socket to ShellMain. */
+    static final class Proxy extends IKeyService.Stub {
+        private final LocalSocket socket;
+        private final Writer out;
+        private final Object writeLock = new Object();
+        private final AtomicLong nextId = new AtomicLong(1);
+        private final ConcurrentHashMap<Long, JSONObject> replies =
+                new ConcurrentHashMap<>();
+        private volatile IActionCallback callback;
+        private volatile boolean closed = false;
+
+        Proxy(Context c) throws Exception {
+            socket = new LocalSocket();
+            socket.connect(new LocalSocketAddress(ShellMain.SOCKET_NAME,
+                    LocalSocketAddress.Namespace.ABSTRACT));
+            out = new OutputStreamWriter(socket.getOutputStream(),
+                    StandardCharsets.UTF_8);
+            BufferedReader in = new BufferedReader(new InputStreamReader(
+                    socket.getInputStream(), StandardCharsets.UTF_8));
+            Thread reader = new Thread(() -> {
+                try {
+                    String line;
+                    while ((line = in.readLine()) != null) {
+                        JSONObject o = new JSONObject(line);
+                        if (o.has("cb")) {
+                            dispatch(o);
+                        } else if (o.has("id")) {
+                            replies.put(o.optLong("id"), o);
+                        }
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    closed = true;
+                }
+            }, "ck-wireless-reader");
+            reader.setDaemon(true);
+            reader.start();
+        }
+
+        private void dispatch(JSONObject o) {
+            IActionCallback cb = callback;
+            if (cb == null) return;
+            try {
+                switch (o.optString("cb", "")) {
+                    case "onTrigger":
+                        cb.onTrigger(o.optString("triggerId", ""),
+                                o.optString("actionId", ""),
+                                o.optBoolean("handledInShell", false));
+                        break;
+                    case "onLearned":
+                        cb.onLearned(o.optString("target", ""),
+                                o.optInt("code", 0));
+                        break;
+                    case "onKeyEvent":
+                        cb.onKeyEvent(o.optString("line", ""));
+                        break;
+                    case "onHoldRamp":
+                        cb.onHoldRamp(o.optString("triggerId", ""),
+                                o.optBoolean("start", false),
+                                o.optInt("durationMs", 0));
+                        break;
+                    default:
+                        break;
+                }
+            } catch (RemoteException ignored) {}
+        }
+
+        private JSONObject call(JSONObject req, boolean waitReply)
+                throws RemoteException {
+            if (closed) throw new RemoteException("wireless daemon closed");
+            long id = -1;
+            try {
+                if (waitReply) {
+                    id = nextId.getAndIncrement();
+                    req.put("id", id);
+                }
+                synchronized (writeLock) {
+                    out.write(req.toString());
+                    out.write('\n');
+                    out.flush();
+                }
+            } catch (Exception e) {
+                throw new RemoteException(String.valueOf(e));
+            }
+            if (!waitReply) return null;
+            long deadline = System.currentTimeMillis() + 15000;
+            while (System.currentTimeMillis() < deadline) {
+                JSONObject r = replies.remove(id);
+                if (r != null) return r;
+                if (closed) throw new RemoteException("wireless daemon closed");
+                try { Thread.sleep(20); } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new RemoteException("interrupted");
+                }
+            }
+            throw new RemoteException("wireless daemon timeout");
+        }
+
+        private JSONObject req(String m) {
+            try { return new JSONObject().put("m", m); }
+            catch (Exception e) { return new JSONObject(); }
+        }
+
+        @Override public void configure(String json) throws RemoteException {
+            try { call(req("configure").put("json", json), false); }
+            catch (Exception e) { throw new RemoteException(String.valueOf(e)); }
+        }
+
+        @Override public String status() throws RemoteException {
+            return call(req("status"), true).optString("result", "");
+        }
+
+        @Override public void setCallback(IActionCallback cb) {
+            callback = cb;
+        }
+
+        @Override public void learn(String target) throws RemoteException {
+            try { call(req("learn").put("target", target), false); }
+            catch (Exception e) { throw new RemoteException(String.valueOf(e)); }
+        }
+
+        @Override public boolean triggerCts() throws RemoteException {
+            return call(req("triggerCts"), true).optBoolean("result", false);
+        }
+
+        @Override public boolean triggerGemini() throws RemoteException {
+            return call(req("triggerGemini"), true).optBoolean("result", false);
+        }
+
+        @Override public String shell(String cmd) throws RemoteException {
+            try {
+                return call(req("shell").put("cmd", cmd), true)
+                        .optString("result", "");
+            } catch (Exception e) {
+                throw new RemoteException(String.valueOf(e));
+            }
+        }
+
+        @Override public void setDisplayState(int rotation, boolean screenOn,
+                boolean pocketNear, boolean charging, boolean keyguardLocked,
+                boolean bluetoothConnected, boolean wifiConnected)
+                throws RemoteException {
+            try {
+                call(req("setDisplayState")
+                        .put("rotation", rotation)
+                        .put("screenOn", screenOn)
+                        .put("pocketNear", pocketNear)
+                        .put("charging", charging)
+                        .put("keyguardLocked", keyguardLocked)
+                        .put("bluetoothConnected", bluetoothConnected)
+                        .put("wifiConnected", wifiConnected), false);
+            } catch (Exception e) {
+                throw new RemoteException(String.valueOf(e));
+            }
+        }
+
+        @Override public void log(String msg) throws RemoteException {
+            try { call(req("log").put("msg", msg), false); }
+            catch (Exception e) { throw new RemoteException(String.valueOf(e)); }
+        }
+
+        @Override public String mediaKey(String pkg, int keyCode)
+                throws RemoteException {
+            try {
+                return call(req("mediaKey").put("pkg", pkg)
+                        .put("keyCode", keyCode), true).optString("result", "");
+            } catch (Exception e) {
+                throw new RemoteException(String.valueOf(e));
+            }
+        }
+
+        @Override public void destroy() {
+            try { call(req("destroy"), false); } catch (Throwable ignored) {}
+            closed = true;
+            try { socket.close(); } catch (Throwable ignored) {}
+        }
+    }
+}
