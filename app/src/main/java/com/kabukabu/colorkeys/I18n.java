@@ -56,7 +56,6 @@ final class I18n {
         EN.put("カメラコントロール スライド上（725）", "Camera control slide up (725)");
         EN.put("カメラコントロール スライド下（726）", "Camera control slide down (726)");
         EN.put("カメラコントロール 半押し（720）", "Camera control half press (720)");
-        EN.put("電源 1回押し", "Power single press");
         EN.put("電源 2回押し", "Power double press");
         EN.put("電源 3回押し", "Power triple press");
         EN.put("電源 長押し", "Power long press");
@@ -431,5 +430,22 @@ final class I18n {
         EN.put("画面常時点灯 切替", "Keep screen on toggle");
         EN.put("画面常時点灯：", "Keep screen on: ");
         EN.put("）", ")");
+        EN.put("リアルタイムイベント", "Realtime events");
+        EN.put("押されたキーコード・デバイス名・判定結果をその場で表示。", "Shows pressed key codes, device names and judgement results live. ");
+        EN.put("未対応端末や新機種のコード調査・バグ報告用。", "For code investigation and bug reports on unsupported/new devices.");
+        EN.put("まだイベントなし（開始してボタンを押すとここに出る）", "No events yet (start the service and press a button)");
+        EN.put("イベントをコピー", "Copy events");
+        EN.put("ナビバー検知位置", "Nav bar detection area");
+        EN.put("ナビバー長押し／2回押しの検知帯。既定（奥行き100%・幅60%・", "Detection band for nav bar long/double press. Defaults (depth 100%, width 60%, ");
+        EN.put("位置ずれ0%）が従来の固定帯。横向きでも追随する。", "offset 0%) match the old fixed band. Follows rotation. ");
+        EN.put("診断タブのリアルタイムイベントで触れた位置を確認できる。", "Check touched positions in the diagnostics realtime events.");
+        EN.put("検知帯の奥行き", "Band depth");
+        EN.put("検知帯の幅", "Band width");
+        EN.put("検知帯の位置ずれ（左右）", "Band offset (left/right)");
+        EN.put("かこって検索はナビバー表示中だけ", "Circle to Search only while nav bar is visible");
+        EN.put("ON（既定）だと全画面（ナビバー非表示）ではナビバーからの", "When ON (default), Circle to Search from the nav bar does not fire in fullscreen (nav bar hidden). ");
+        EN.put("かこって検索が発火しない。電源2回押し等は対象外。", "Power double press etc. are unaffected.");
+        EN.put("ライト ON", "Flashlight ON");
+        EN.put("ライト OFF", "Flashlight OFF");
     }
 }

@@ -34,7 +34,7 @@ DEPS_CP="$OUT/deps/shizuku-api/classes.jar:$OUT/deps/shizuku-provider/classes.ja
 "$BT/aapt2" link -I "$ANDROID_JAR" \
   --manifest app/src/main/AndroidManifest.xml \
   --java "$OUT/gen" \
-  --version-code 20 --version-name 0.4.7 \
+  --version-code 21 --version-name 0.5.0 \
   -o "$OUT/unsigned.apk" "$OUT/res.zip"
 
 # Regression guard: AAR manifests are NOT merged by this manual build.
@@ -117,6 +117,6 @@ fi
 mkdir -p "$HOME/workspace/your_files"
 "$BT/apksigner" sign --ks "$KS" --ks-key-alias colorkeys \
   --ks-pass "pass:$KS_PASS" --key-pass "pass:$KS_PASS" \
-  --out "$HOME/workspace/your_files/ColorKeys-0.4.7.apk" "$OUT/aligned.apk"
-"$BT/apksigner" verify --print-certs "$HOME/workspace/your_files/ColorKeys-0.4.7.apk" | head -3
-ls -la "$HOME/workspace/your_files/ColorKeys-0.4.7.apk"
+  --out "$HOME/workspace/your_files/ColorKeys-0.5.0.apk" "$OUT/aligned.apk"
+"$BT/apksigner" verify --print-certs "$HOME/workspace/your_files/ColorKeys-0.5.0.apk" | head -3
+ls -la "$HOME/workspace/your_files/ColorKeys-0.5.0.apk"

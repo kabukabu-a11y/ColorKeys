@@ -75,6 +75,13 @@ public class KeyService extends IKeyService.Stub {
     private volatile boolean pausedAll = false;
     private volatile int cooldownMs = 0;
     private volatile boolean screenOffKeys = true;
+    // Nav-bar detection band adjustment (v0.5.0); defaults reproduce
+    // the old fixed band (depth scale 100%, width 60% centred).
+    private volatile int navBandDepthScale = 100;
+    private volatile int navBandWidthPct = 60;
+    private volatile int navBandOffsetPct = 0;
+    // CTS from the nav bar only while the nav bar is visible.
+    private volatile boolean ctsNavBarOnly = true;
     private volatile Set<String> excludedPkgs = Collections.emptySet();
     private volatile JSONObject actions = new JSONObject();
     private volatile JSONObject appOverrides = new JSONObject();
@@ -291,6 +298,10 @@ public class KeyService extends IKeyService.Stub {
             I18n.setEnglish(o.optBoolean("english", I18n.isEnglish()));
             cooldownMs = clamp(o.optInt("cooldownMs", cooldownMs), 0, 1500);
             screenOffKeys = o.optBoolean("screenOffKeys", screenOffKeys);
+            navBandDepthScale = clamp(o.optInt("navBandDepthScale", navBandDepthScale), 50, 250);
+            navBandWidthPct = clamp(o.optInt("navBandWidthPct", navBandWidthPct), 20, 100);
+            navBandOffsetPct = clamp(o.optInt("navBandOffsetPct", navBandOffsetPct), -30, 30);
+            ctsNavBarOnly = o.optBoolean("ctsNavBarOnly", ctsNavBarOnly);
             if (o.has("excludedPkgs")) {
                 JSONArray arr = o.getJSONArray("excludedPkgs");
                 Set<String> set = new HashSet<>();
@@ -361,7 +372,11 @@ public class KeyService extends IKeyService.Stub {
           .append(" timeRange=").append(timeStartMin).append('-').append(timeEndMin)
           .append(" keyguardLocked=").append(keyguardLocked)
           .append(" paused=").append(pausedAll)
-          .append(" navDoubleMs=").append(navDoubleMs).append('\n');
+          .append(" navDoubleMs=").append(navDoubleMs)
+          .append(" navBand=depth").append(navBandDepthScale).append('%')
+          .append("/width").append(navBandWidthPct).append('%')
+          .append("/offset").append(navBandOffsetPct).append('%')
+          .append(" ctsNavBarOnly=").append(ctsNavBarOnly).append('\n');
         sb.append("devices:\n").append(I18n.t(devicesInfo)).append('\n');
         sb.append(I18n.t("かこって検索: ")).append(I18n.t(lastCts)).append('\n');
         sb.append("codes: snap=").append(codeSnap)
@@ -631,6 +646,45 @@ public class KeyService extends IKeyService.Stub {
             diag.addLast(ts + " " + msg);
             while (diag.size() > 60) diag.removeFirst();
         }
+    }
+
+    /** Realtime event viewer line to the app (diagnostics tab).
+     *  Best-effort: never blocks or throws into the key path. */
+    private void emitKeyEvent(String line) {
+        IActionCallback cb = callback;
+        if (cb == null) return;
+        try { cb.onKeyEvent(line); } catch (Exception ignored) {}
+    }
+
+    private String deviceLabel(String path) {
+        String name = deviceNames.get(path);
+        return (name != null && !name.isEmpty() ? name + " " : "") + "(" + path + ")";
+    }
+
+    private static String keyName(int code) {
+        String n = spruceName(code);
+        if (n != null) return n;
+        switch (code) {
+            case KEY_POWER: return "POWER";
+            case KEY_VOLUMEUP: return "VOLUME_UP";
+            case KEY_VOLUMEDOWN: return "VOLUME_DOWN";
+            case 102: return "HOME";
+            default: return "";
+        }
+    }
+
+    /** CTS hold ramp start/stop to the app (haptic crescendo). */
+    private void emitHoldRamp(String triggerId, boolean start, int durationMs) {
+        IActionCallback cb = callback;
+        if (cb == null) return;
+        try { cb.onHoldRamp(triggerId, start, durationMs); }
+        catch (Exception ignored) {}
+    }
+
+    /** True when this trigger may resolve to Circle to Search
+     *  (directly, via an override, or inside a macro). */
+    private boolean mayFireCts(String triggerId) {
+        return anyActionIs(triggerId, "cts");
     }
 
     // ---------- device discovery / readers ----------
@@ -903,6 +957,7 @@ public class KeyService extends IKeyService.Stub {
         private boolean cancelled = false;
         private boolean onBar = false;
         private long lastTapUpAt = 0;
+        private boolean rampActive = false;
 
         TouchState(int maxX, int maxY) {
             this.maxX = maxX;
@@ -910,19 +965,42 @@ public class KeyService extends IKeyService.Stub {
             java.util.Arrays.fill(ids, -1);
         }
 
+        // Detection band (v0.5.0 adjustable): depth from the nav-bar
+        // edge (portrait base 4% of height, landscape base 9% of
+        // width, scaled by navBandDepthScale), width navBandWidthPct
+        // of the bar centred at 50% + navBandOffsetPct. Defaults
+        // (100 / 60 / 0) are exactly the old fixed band.
         private boolean isPointOnGestureBar(int x, int y, int rot) {
+            float scale = navBandDepthScale / 100f;
+            float halfW = navBandWidthPct / 200f;
+            float centre = 0.50f + navBandOffsetPct / 100f;
+            float lo = Math.max(0f, centre - halfW);
+            float hi = Math.min(1f, centre + halfW);
+            float depthP = Math.min(0.30f, 0.04f * scale);
+            float depthL = Math.min(0.30f, 0.09f * scale);
             switch (rot) {
                 case Surface.ROTATION_90:
                     // Landscape (top on left): physical bottom edge is raw maxX
-                    return x >= maxX * 0.91f && y >= maxY * 0.20f && y <= maxY * 0.80f;
+                    return x >= maxX * (1f - depthL)
+                            && y >= maxY * lo && y <= maxY * hi;
                 case Surface.ROTATION_270:
                     // Landscape (top on right): physical bottom edge is raw x=0
-                    return x <= maxX * 0.09f && y >= maxY * 0.20f && y <= maxY * 0.80f;
+                    return x <= maxX * depthL
+                            && y >= maxY * lo && y <= maxY * hi;
                 case Surface.ROTATION_180:
-                    return y <= maxY * 0.04f && x >= maxX * 0.20f && x <= maxX * 0.80f;
+                    return y <= maxY * depthP
+                            && x >= maxX * lo && x <= maxX * hi;
                 case Surface.ROTATION_0:
                 default:
-                    return y >= maxY * 0.96f && x >= maxX * 0.20f && x <= maxX * 0.80f;
+                    return y >= maxY * (1f - depthP)
+                            && x >= maxX * lo && x <= maxX * hi;
+            }
+        }
+
+        private void stopRampLocked() {
+            if (rampActive) {
+                rampActive = false;
+                emitHoldRamp("nav_hold", false, 0);
             }
         }
 
@@ -945,8 +1023,10 @@ public class KeyService extends IKeyService.Stub {
                             fired = false; cancelled = false; onBar = false;
                         } else {
                             cancelled = true;
+                            stopRampLocked();
                         }
                     } else if (fingerCount() == 0) {
+                        stopRampLocked();
                         long now = SystemClock.elapsedRealtime();
                         long maxTapMs = 350L;
                         boolean tap = downAt != 0 && onBar && !fired && !cancelled
@@ -957,6 +1037,7 @@ public class KeyService extends IKeyService.Stub {
                             if (now - lastTapUpAt <= navDoubleMs) {
                                 lastTapUpAt = 0;
                                 log("nav double tap fired");
+                                emitKeyEvent("nav double tap -> nav_double fired");
                                 fireTrigger("nav_double", tapDown);
                             } else {
                                 lastTapUpAt = now;
@@ -986,17 +1067,34 @@ public class KeyService extends IKeyService.Stub {
             if (startX < 0) {
                 startX = x; startY = y;
                 onBar = isPointOnGestureBar(x, y, rot);
+                // Viewer line only near the nav edge (every touch on
+                // the screen would flood it); helps band adjustment.
+                boolean nearEdge = rot == Surface.ROTATION_90 ? x >= maxX * 0.85f
+                        : rot == Surface.ROTATION_270 ? x <= maxX * 0.15f
+                        : rot == Surface.ROTATION_180 ? y <= maxY * 0.15f
+                        : y >= maxY * 0.85f;
+                if (nearEdge) {
+                    emitKeyEvent("nav touch down x=" + x + "/" + maxX
+                            + " y=" + y + "/" + maxY + " rot=" + rot
+                            + " -> " + (onBar ? "on nav bar" : "off nav bar"));
+                }
                 if (!onBar || !assigned("nav_hold")) {
                     if (!onBar) cancelled = true;
                     return;
                 }
                 final long myDown = downAt;
+                if (mayFireCts("nav_hold")) {
+                    rampActive = true;
+                    emitHoldRamp("nav_hold", true, navHoldMs);
+                }
                 timer.schedule(() -> {
                     synchronized (TouchState.this) {
                         if (downAt != myDown || fired || cancelled || !screenInteractive) return;
                         fired = true;
+                        stopRampLocked();
                     }
                     log("nav hold fired (rot=" + rot + ")");
+                    emitKeyEvent("nav hold -> nav_hold fired");
                     fireTrigger("nav_hold", myDown);
                 }, navHoldMs, TimeUnit.MILLISECONDS);
                 return;
@@ -1004,7 +1102,11 @@ public class KeyService extends IKeyService.Stub {
             float tolX = maxX * 0.025f;
             float tolY = maxY * 0.012f;
             if (Math.abs(x - startX) > tolX || Math.abs(y - startY) > tolY) {
+                if (!cancelled && onBar) {
+                    emitKeyEvent("nav hold cancelled (moved)");
+                }
                 cancelled = true;
+                stopRampLocked();
             }
         }
     }
@@ -1572,6 +1674,11 @@ public class KeyService extends IKeyService.Stub {
         boolean tripleFired = false;
         boolean chordConsumed = false;
         int token = 0;
+        // v0.5.0 camera_long via 721/727 hold: resolution deferred
+        // while the button is still held ("single"/"double"/
+        // "pendingSingle"), so a hold cannot also fire the single.
+        String deferredKind = null;
+        boolean rampActive = false;
     }
 
     // Codes currently held (any device, incl. logcat-sourced Snap),
@@ -1596,6 +1703,13 @@ public class KeyService extends IKeyService.Stub {
 
     private final Map<Integer, KeyState> keyStates = new HashMap<>();
     private final Map<Integer, Long> spruceDownAt = new ConcurrentHashMap<>();
+    // Camera-control hold episode (v0.5.0): 723 never arrives on the
+    // target device, and 722 is only a short pulse, so camera_long
+    // is judged from how long 721 (hard press) / 727 (finger detect)
+    // stay down after a real press (721 or 722). Guarded by the
+    // KeyState(722) lock where noted; token cancels stale timers.
+    private long cameraHoldPressAt = 0;
+    private int cameraHoldToken = 0;
 
     private String prefixFor(int code) {
         if (code == KEY_POWER) return "power";
@@ -1686,6 +1800,117 @@ public class KeyService extends IKeyService.Stub {
         return code == 720 || code == 725 || code == 726 || code == 727;
     }
 
+    /** 721/727 still down (finger still on the camera control). */
+    private boolean cameraHoldActive() {
+        long now = SystemClock.elapsedRealtime();
+        Long a = spruceDownAt.get(721);
+        Long b = spruceDownAt.get(727);
+        // A missed UP must not look like a forever hold.
+        return (a != null && now - a < 5000) || (b != null && now - b < 5000);
+    }
+
+    /** A real camera-control press started (721 hard press or 722
+     *  short press): arm the camera_long hold timer. 727 alone
+     *  (finger resting, no press) never arms it. */
+    private void armCameraHold(long now, int sourceCode) {
+        if (codeCamera != 722 || !assigned("camera_long")) return;
+        KeyState st = stateFor(722);
+        final int token;
+        final long pressAt;
+        synchronized (st) {
+            if (cameraHoldPressAt != 0) return; // episode already armed
+            cameraHoldPressAt = now;
+            pressAt = now;
+            token = ++cameraHoldToken;
+        }
+        log("camera hold armed via code=" + sourceCode
+                + " (721/727 hold judgement, longMs=" + longMs + ")");
+        if (mayFireCts("camera_long")) {
+            synchronized (st) {
+                if (!st.rampActive) {
+                    st.rampActive = true;
+                    emitHoldRamp("camera_long", true, longMs);
+                }
+            }
+        }
+        timer.schedule(() -> {
+            synchronized (st) {
+                if (cameraHoldToken != token || cameraHoldPressAt != pressAt) return;
+                if (!cameraHoldActive()) return; // released; UP path resolves
+                if (st.longFired || st.chordConsumed) return;
+                if (!assigned("camera_long")) return;
+                st.longFired = true;
+                if (st.rampActive) {
+                    st.rampActive = false;
+                    emitHoldRamp("camera_long", false, 0);
+                }
+                st.deferredKind = null;
+                st.singlePending = false;
+                st.pendingCount = 0;
+                st.secondPress = false;
+                st.token++;
+                cameraGestureUntil = SystemClock.elapsedRealtime() + 400;
+            }
+            log("camera_long fired via 721/727 hold (held>="
+                    + longMs + "ms, no 723)");
+            emitKeyEvent("camera hold -> camera_long fired (721/727 hold)");
+            fireTrigger("camera_long", pressAt);
+        }, longMs, TimeUnit.MILLISECONDS);
+    }
+
+    /** 721/727 released: if the hold episode is over, resolve a
+     *  deferred single/double (short press) now. */
+    private void maybeEndCameraHold(long now) {
+        if (codeCamera != 722 || cameraHoldActive()) return;
+        KeyState st = stateFor(722);
+        String kind;
+        long pressAt;
+        synchronized (st) {
+            if (cameraHoldPressAt == 0 && st.deferredKind == null) return;
+            cameraHoldPressAt = 0;
+            cameraHoldToken++; // cancel the hold timer
+            kind = st.deferredKind;
+            st.deferredKind = null;
+            if (st.rampActive) {
+                st.rampActive = false;
+                emitHoldRamp("camera_long", false, 0);
+            }
+            pressAt = st.firstDownAt != 0 ? st.firstDownAt : now;
+            if (st.longFired) kind = null;
+        }
+        if (kind == null) return;
+        log("camera hold released early -> deferred " + kind);
+        if ("double".equals(kind)) {
+            if (assigned("camera_double")) {
+                cameraDoubleFiredAt = now;
+                fireTrigger("camera_double", pressAt);
+            } else if (assigned("camera_single")) {
+                fireTrigger("camera_single", pressAt);
+            }
+        } else if ("pendingSingle".equals(kind)) {
+            // Double-press may still follow: start the usual wait.
+            final int token;
+            synchronized (st) {
+                st.singlePending = true;
+                st.pendingCount = 1;
+                st.lastUpAt = now;
+                token = ++st.token;
+            }
+            timer.schedule(() -> {
+                synchronized (st) {
+                    if (st.token != token || st.pendingCount != 1) return;
+                    st.pendingCount = 0;
+                    st.singlePending = false;
+                }
+                if (assigned("camera_single")) {
+                    fireTrigger("camera_single", pressAt);
+                }
+            }, doubleMs, TimeUnit.MILLISECONDS);
+        } else if (assigned("camera_single")) {
+            fireTrigger("camera_single", pressAt);
+        }
+    }
+
     private void onKey(String path, int code, int value, boolean fromTouch) {
         if (value != 0 && value != 1) return;
         boolean touchKey = fromTouch || (code >= 0x140 && code <= 0x14f);
@@ -1725,6 +1950,20 @@ public class KeyService extends IKeyService.Stub {
             log("key up code=" + code + " " + spruceName(code)
                     + (d != null ? " held=" + (now - d) + "ms" : ""));
         }
+        if (raw) {
+            String pf = prefixFor(code);
+            emitKeyEvent("code=" + code
+                    + (keyName(code).isEmpty() ? "" : " " + keyName(code))
+                    + (value == 1 ? " DOWN" : " UP")
+                    + " dev=" + deviceLabel(path)
+                    + " -> " + (pf != null ? pf + " judgement"
+                            : code == 723 || code == 724 ? "camera gesture"
+                            : code == 720 || code == 725 || code == 726
+                                    ? "camera slide/half"
+                            : code == 721 || code == 727
+                                    ? "camera hold tracking"
+                            : "unassigned code"));
+        }
         String armedTarget = learnTarget;
         if (value == 1 && armedTarget != null && !touchKey) {
             if (now - learnArmedAt > 30000) {
@@ -1755,6 +1994,15 @@ public class KeyService extends IKeyService.Stub {
         // 722, so camera_long / camera_double never fired from 722 alone.
         if (codeCamera == 722 && (code == 723 || code == 724) && raw) {
             if (value == 1) onSpruceGesture(code, now);
+            return;
+        }
+        // Camera hold tracking (v0.5.0): 721 hard press arms the
+        // camera_long hold timer; releasing 721+727 ends the episode
+        // and resolves a deferred short press. 727 alone (finger
+        // resting) does not arm, so it cannot fire camera_long.
+        if (codeCamera == 722 && raw && (code == 721 || code == 727)) {
+            if (value == 1 && code == 721) armCameraHold(now, code);
+            if (value == 0) maybeEndCameraHold(now);
             return;
         }
         // Slide / half-press (720/725/726): own triggers since v0.4.0.
@@ -1797,6 +2045,7 @@ public class KeyService extends IKeyService.Stub {
             lastSnapInputAt = now;
         }
         KeyState st = stateFor(code);
+        if (value == 1 && "camera".equals(prefix)) armCameraHold(now, code);
         if (value == 1) {
             // Chord: this key went down while a partner key is held.
             // Fires on the second key's DOWN; both keys' own
@@ -1837,6 +2086,13 @@ public class KeyService extends IKeyService.Stub {
                     other.secondPress = false;
                     other.thirdPress = false;
                     other.token++;
+                }
+                synchronized (st) {
+                    st.deferredKind = null;
+                    if (st.rampActive) {
+                        st.rampActive = false;
+                        emitHoldRamp(prefix + "_long", false, 0);
+                    }
                 }
                 log("chord " + chord + " (codes " + chordPartner + "+" + code + ")");
                 fireTrigger(chord, now);
@@ -1916,6 +2172,14 @@ public class KeyService extends IKeyService.Stub {
             if (firePowerDoubleNow) fireTrigger("power_double", pressAt);
             if (fireSingleNow) fireTrigger(prefix + "_single", pressAt);
             if (!hasLong || fireTripleNow) return;
+            if (mayFireCts(prefix + "_long")) {
+                boolean startRamp;
+                synchronized (st) {
+                    startRamp = !st.rampActive;
+                    st.rampActive = true;
+                }
+                if (startRamp) emitHoldRamp(prefix + "_long", true, longMs);
+            }
             final long myDown = now;
             timer.schedule(() -> {
                 boolean firstTapToo;
@@ -1924,6 +2188,10 @@ public class KeyService extends IKeyService.Stub {
                             || st.tripleFired || st.chordConsumed) return;
                     if (!assigned(prefix + "_long")) return;
                     st.longFired = true;
+                    if (st.rampActive) {
+                        st.rampActive = false;
+                        emitHoldRamp(prefix + "_long", false, 0);
+                    }
                     firstTapToo = st.secondPress;
                     st.secondPress = false;
                     st.pendingCount = 0;
@@ -1937,6 +2205,17 @@ public class KeyService extends IKeyService.Stub {
             }, longMs, TimeUnit.MILLISECONDS);
         } else {
             synchronized (heldCodes) { heldCodes.remove(code); }
+            synchronized (st) {
+                // Camera: 722 pulses up early while 721/727 keep the
+                // hold (and the ramp) going until camera_long fires
+                // or the hold is released (maybeEndCameraHold stops).
+                boolean keepRamp = "camera".equals(prefix)
+                        && assigned("camera_long") && cameraHoldActive();
+                if (st.rampActive && !keepRamp) {
+                    st.rampActive = false;
+                    emitHoldRamp(prefix + "_long", false, 0);
+                }
+            }
             String fire = null;
             synchronized (st) {
                 if (st.chordConsumed) {
@@ -1962,6 +2241,33 @@ public class KeyService extends IKeyService.Stub {
                 }
                 boolean hasDouble = assigned(prefix + "_double");
                 boolean hasTriple = assigned(prefix + "_triple");
+                // Camera: 722 is a short pulse while 721/727 stay
+                // down for the whole hold. Defer the single/double
+                // resolution until the hold ends (maybeEndCameraHold)
+                // or the hold timer fires camera_long -- otherwise
+                // the single fires first and the long double-fires.
+                if ("camera".equals(prefix) && assigned("camera_long")
+                        && cameraHoldActive() && !st.thirdPress) {
+                    st.deferredKind = st.secondPress
+                            ? (hasDouble ? "double" : "single")
+                            : (hasDouble || hasTriple)
+                                    ? "pendingSingle" : "single";
+                    st.secondPress = false;
+                    log("camera press deferred (" + st.deferredKind
+                            + ") while 721/727 held");
+                    // Safety net: a missed 721/727 UP must not leave
+                    // the deferred press unresolved forever.
+                    timer.schedule(() -> {
+                        synchronized (st) {
+                            if (st.deferredKind == null) return;
+                        }
+                        if (!cameraHoldActive()) {
+                            maybeEndCameraHold(
+                                    SystemClock.elapsedRealtime());
+                        }
+                    }, longMs + 1000, TimeUnit.MILLISECONDS);
+                    return;
+                }
                 if (st.thirdPress) {
                     // Triple already fired on DOWN.
                     st.thirdPress = false;
@@ -2036,6 +2342,9 @@ public class KeyService extends IKeyService.Stub {
             // cancel the single still waiting for a second press, and
             // keep the 722 release of this same press from firing
             st.singlePending = false;
+            st.deferredKind = null;
+            cameraHoldPressAt = 0;
+            cameraHoldToken++;
             st.token++;
             st.secondPress = false;
             if (st.downAt != 0) {
@@ -2045,7 +2354,9 @@ public class KeyService extends IKeyService.Stub {
             if (code == 724) cameraDoubleFiredAt = now;
             cameraGestureUntil = now + 400;
         }
-        log("camera gesture " + spruceName(code) + " -> " + trig);
+        log("camera gesture " + spruceName(code) + " -> " + trig
+                + " (driver code route)");
+        emitKeyEvent("camera gesture code=" + code + " -> " + trig + " fired");
         fireTrigger(trig, now);
     }
 
@@ -2402,6 +2713,46 @@ public class KeyService extends IKeyService.Stub {
         return new Resolved(actions.optString(triggerId, "none"), "default", fg);
     }
 
+    /**
+     * Is the navigation bar currently visible? Parsed from
+     * `dumpsys window windows` (the NavigationBar window's
+     * isVisible / mViewVisibility). Returns null when it cannot be
+     * determined on this build -- callers must then allow the
+     * action (never break CTS on a parse failure) and log it.
+     */
+    private Boolean navBarVisible() {
+        try {
+            String out = shell("dumpsys window windows"
+                    + " | grep -A 40 -i 'NavigationBar' | head -n 80");
+            if (out == null || out.isEmpty()
+                    || out.toLowerCase(Locale.US).contains("error")) {
+                return null;
+            }
+            boolean inNav = false;
+            for (String line : out.split("\n")) {
+                String t = line.trim();
+                if (t.contains("NavigationBar")
+                        && (t.contains("WindowState")
+                                || t.startsWith("Window #"))) {
+                    inNav = true;
+                    continue;
+                }
+                if (!inNav) continue;
+                if (t.startsWith("Window #")) break; // next window
+                if (t.contains("isVisible=true")) return Boolean.TRUE;
+                if (t.contains("isVisible=false")) return Boolean.FALSE;
+                if (t.contains("mViewVisibility=0x0")) return Boolean.TRUE;
+                if (t.contains("mViewVisibility=0x4")
+                        || t.contains("mViewVisibility=0x8")) {
+                    return Boolean.FALSE;
+                }
+            }
+            return null;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
     private void doFire(String triggerId, long queuedAt, long pressAt) {
         if (pausedAll) {
             log("trigger " + triggerId + " suppressed (paused)");
@@ -2441,8 +2792,32 @@ public class KeyService extends IKeyService.Stub {
                 lastFiredAt.put(triggerId, now);
             }
         }
+        // CTS from the nav bar only while the nav bar is visible
+        // (v0.5.0, setting ctsNavBarOnly, default on): in fullscreen
+        // (immersive) the bottom-edge hold must not open CTS. Scope
+        // is nav_hold / nav_double resolving to cts (or a macro
+        // containing cts); other triggers are unaffected. Unknown
+        // visibility (parse failure) allows it and logs the fallback.
+        if (ctsNavBarOnly
+                && ("nav_hold".equals(triggerId) || "nav_double".equals(triggerId))
+                && ("cts".equals(action)
+                        || ("macro".equals(action)
+                                && macroContains(triggerId, "cts")))) {
+            Boolean visible = navBarVisible();
+            if (visible == null) {
+                log("cts nav-bar visibility unknown; allowing (fallback)");
+            } else if (!visible) {
+                log("trigger " + triggerId + " -> " + action
+                        + " suppressed (nav bar hidden / fullscreen,"
+                        + " ctsNavBarOnly)");
+                emitKeyEvent(triggerId + " -> " + action
+                        + " suppressed (fullscreen)");
+                return;
+            }
+        }
         log("trigger " + triggerId + " -> " + action
                 + ("default".equals(r.source) ? "" : " (" + r.source + ")"));
+        emitKeyEvent("trigger " + triggerId + " -> " + action);
         if ("camera".equals(action)) {
             // Haptic first (oneway call, the app vibrates in parallel),
             // then launch from here: no hop through the app. The wallet

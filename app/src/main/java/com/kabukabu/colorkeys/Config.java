@@ -53,7 +53,6 @@ final class Config {
         {"camera_slide_up", "カメラコントロール スライド上（725）", "camera"},
         {"camera_slide_down", "カメラコントロール スライド下（726）", "camera"},
         {"camera_half", "カメラコントロール 半押し（720）", "camera"},
-        {"power_single", "電源 1回押し", "power"},
         {"power_double", "電源 2回押し", "power"},
         {"power_triple", "電源 3回押し", "power"},
         {"power_long", "電源 長押し", "power"},
@@ -141,6 +140,10 @@ final class Config {
             case "camera_single": return "camera";
             case "camera_slide_up": return "volume_up";
             case "camera_slide_down": return "volume_down";
+            // v0.5.0: chord default is the power menu (the recommended
+            // pairing). Only the default changes; a saved assignment
+            // for this trigger is never overwritten.
+            case "chord_power_vol_up": return "power_menu";
             default: return "none";
         }
     }
@@ -402,7 +405,11 @@ final class Config {
             case "contextTimeStartMin":
             case "contextTimeEndMin": return clampNum(v, 0, 1439);
             case "disableCnWallet":
-            case "keepAwakeOn": return v instanceof Boolean ? v : null;
+            case "keepAwakeOn":
+            case "ctsNavBarOnly": return v instanceof Boolean ? v : null;
+            case "navBandDepthScale": return clampNum(v, 50, 250);
+            case "navBandWidthPct": return clampNum(v, 20, 100);
+            case "navBandOffsetPct": return clampNum(v, -30, 30);
             case "keepAwakeOrigTimeout": return clampNum(v, 0, Integer.MAX_VALUE);
             case "appOverrides": return sanitizeOverrides(v, true);
             case "contextOverrides": return sanitizeOverrides(v, false);
@@ -476,7 +483,11 @@ final class Config {
                 java.util.Iterator<String> it = inner.keys();
                 while (it.hasNext()) {
                     String trig = it.next();
-                    if (enabled(c, trig)) kept.put(trig, inner.optString(trig, "none"));
+                    // isTrigger drops leftovers of removed triggers
+                    // (power_single, removed in v0.5.0) from old settings.
+                    if (isTrigger(trig) && enabled(c, trig)) {
+                        kept.put(trig, inner.optString(trig, "none"));
+                    }
                 }
                 if (kept.length() > 0) out.put(ok, kept);
             }
@@ -496,6 +507,14 @@ final class Config {
             o.put("doubleMs", p.getInt("doubleMs", 350));
             o.put("navDoubleMs", p.getInt("navDoubleMs", 350));
             o.put("pausedAll", p.getBoolean("pausedAll", false));
+            // Nav-bar detection band adjustment (v0.5.0). Defaults
+            // (100 / 60 / 0) reproduce the pre-v0.5.0 fixed band.
+            o.put("navBandDepthScale", p.getInt("navBandDepthScale", 100));
+            o.put("navBandWidthPct", p.getInt("navBandWidthPct", 60));
+            o.put("navBandOffsetPct", p.getInt("navBandOffsetPct", 0));
+            // Circle to Search from the nav bar only while the nav
+            // bar is visible (default on since v0.5.0; see README).
+            o.put("ctsNavBarOnly", p.getBoolean("ctsNavBarOnly", true));
             // Tri-state: only send a value once the user has touched
             // the toggle, so a fresh install never enables/disables
             // the ColorOS wallet package on its own.

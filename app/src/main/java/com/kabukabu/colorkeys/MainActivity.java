@@ -70,6 +70,7 @@ public class MainActivity extends Activity {
     private Palette pal;
     private boolean lastNight;
     private TextView heroTitle, heroSub, heroDot, heroStatusChip, diagView,
+            eventView,
             setupStatus, defaultAppLabel, learnedCodesLabel, excludedAppsLabel,
             hapticStyleLabel;
     private LinearLayout activeShortcutsBox;
@@ -86,6 +87,7 @@ public class MainActivity extends Activity {
     private ScrollView mainScroll;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private boolean startAfterGrant = false;
+    private boolean eventRefreshScheduled = false;
 
     private final Shizuku.OnBinderReceivedListener binderReceived = () -> handler.post(this::render);
     private final Shizuku.OnBinderDeadListener binderDead = () -> handler.post(this::render);
@@ -514,11 +516,21 @@ public class MainActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         handler.post(refreshTick);
+        WatchService.keyEventListener = line -> {
+            if (eventRefreshScheduled) return;
+            eventRefreshScheduled = true;
+            handler.postDelayed(() -> {
+                eventRefreshScheduled = false;
+                refreshEventView();
+            }, 100);
+        };
+        refreshEventView();
     }
 
     @Override protected void onPause() {
         super.onPause();
         handler.removeCallbacks(refreshTick);
+        WatchService.keyEventListener = null;
     }
 
     @Override protected void onDestroy() {
@@ -1248,16 +1260,16 @@ public class MainActivity extends Activity {
 
     /**
      * Searchable action picker used by trigger assignment, macro
-     * steps and per-app/context overrides. "指定アプリを開く" comes
-     * first (after the inherit entry on overrides), then "なし",
-     * then the rest in Config.ACTIONS order.
+     * steps and per-app/context overrides. "なし" comes first
+     * (after the inherit entry on overrides), then
+     * "指定アプリを開く", then the rest in Config.ACTIONS order.
      */
     private void showActionPicker(String title, String current,
                                   boolean includeInherit,
                                   boolean excludeMacro, ActionPicked cb) {
         List<ActionEntry> all = new ArrayList<>();
         if (includeInherit) all.add(new ActionEntry(null, "既定に従う（上書き解除）"));
-        for (String want : new String[]{"app", "none"}) {
+        for (String want : new String[]{"none", "app"}) {
             for (String[] a : Config.ACTIONS) {
                 if (want.equals(a[0])) all.add(new ActionEntry(a[0], a[1]));
             }
@@ -1600,7 +1612,39 @@ public class MainActivity extends Activity {
         toast(I18n.t("対象ボタンを1回押してね"));
     }
 
+    private void refreshEventView() {
+        if (eventView == null || isFinishing() || isDestroyed()) return;
+        StringBuilder sb = new StringBuilder();
+        synchronized (WatchService.keyEvents) {
+            for (String line : WatchService.keyEvents) {
+                sb.append(line).append('\n');
+            }
+        }
+        eventView.setText(sb.length() == 0
+                ? I18n.t("まだイベントなし（開始してボタンを押すとここに出る）")
+                : sb.toString().trim());
+    }
+
     private void buildDiag(LinearLayout page) {
+        // Realtime key-event viewer (v0.5.0)
+        LinearLayout evCard = card();
+        evCard.addView(sectionHeader(I18n.t("リアルタイムイベント")));
+        evCard.addView(label(I18n.t("押されたキーコード・デバイス名・判定結果をその場で表示。")
+                + I18n.t("未対応端末や新機種のコード調査・バグ報告用。"), 12.5f, true));
+        eventView = label("", 12f, true);
+        eventView.setTypeface(Typeface.MONOSPACE);
+        evCard.addView(eventView);
+        evCard.addView(outlinedButton(I18n.t("イベントをコピー"), () -> {
+            ClipboardManager cm = getSystemService(ClipboardManager.class);
+            if (cm != null) {
+                cm.setPrimaryClip(ClipData.newPlainText(
+                        "colorkeys-events", eventView.getText()));
+                toast(I18n.t("コピーした"));
+            }
+        }));
+        page.addView(evCard);
+        refreshEventView();
+
         LinearLayout card = card();
         card.addView(sectionHeader(I18n.t("診断ログ")));
         diagView = label("", 12f, true);
@@ -1710,6 +1754,26 @@ public class MainActivity extends Activity {
                 + I18n.t("ONの間はウォレットを開く割り当てでも開けない。")
                 + I18n.t("反映にはサービスの稼働が必要。")));
         page.addView(walletCard);
+
+        // Nav-bar detection band + CTS fullscreen rule (v0.5.0)
+        LinearLayout navCard = card();
+        navCard.addView(sectionHeader(I18n.t("ナビバー検知位置")));
+        navCard.addView(label(
+                I18n.t("ナビバー長押し／2回押しの検知帯。既定（奥行き100%・幅60%・")
+                + I18n.t("位置ずれ0%）が従来の固定帯。横向きでも追随する。")
+                + I18n.t("診断タブのリアルタイムイベントで触れた位置を確認できる。"),
+                12.5f, true));
+        navCard.addView(sliderRow("navBandDepthScale", 100, 50, 250,
+                I18n.t("検知帯の奥行き"), "%"));
+        navCard.addView(sliderRow("navBandWidthPct", 60, 20, 100,
+                I18n.t("検知帯の幅"), "%"));
+        navCard.addView(sliderRow("navBandOffsetPct", 0, -30, 30,
+                I18n.t("検知帯の位置ずれ（左右）"), "%"));
+        navCard.addView(switchRow("ctsNavBarOnly", true,
+                I18n.t("かこって検索はナビバー表示中だけ"),
+                I18n.t("ON（既定）だと全画面（ナビバー非表示）ではナビバーからの")
+                + I18n.t("かこって検索が発火しない。電源2回押し等は対象外。")));
+        page.addView(navCard);
 
         // Haptics & Timing
         LinearLayout card = card();

@@ -1,7 +1,7 @@
 # ColorKeys
 
 A Shizuku app for ColorOS that remaps hardware buttons and the navigation
-bar: nav bar long/double press, power (single/double/triple/long press),
+bar: nav bar long/double press, power (double/triple/long press),
 action button (Snap Key), camera control (Quick Button, including slide
 and half press), volume keys, and key chords can each be assigned actions
 such as Circle to Search, Gemini, camera, flashlight, screen recording,
@@ -17,7 +17,18 @@ The UI is available in Japanese and English (Settings → Language).
 > fully work. Shizuku is required; allowing auto-start and exempting the
 > app from battery optimization in ColorOS settings is recommended.
 
-ColorOS向けのShizukuアプリ。ナビバー長押し・2回押し、電源（1回/2回/3回/長押し）、
+v0.5.0: power single-press trigger removed; Power+Volume Up chord
+now defaults to the power menu; action picker lists "None" first;
+camera-control long press is judged from 721/727 hold time (723
+never arrives on the target device); adjustable nav-bar detection
+band (depth/width/offset, defaults match the old fixed band);
+realtime key-event viewer in the diagnostics tab; ON/OFF haptic +
+toast feedback for toggle actions; haptic crescendo while holding
+for Circle to Search; Circle to Search from the nav bar only fires
+while the nav bar is visible by default (fullscreen suppression,
+can be turned off in Settings; unknown visibility allows it).
+
+ColorOS向けのShizukuアプリ。ナビバー長押し・2回押し、電源（2回/3回/長押し）、
 アクションボタン（Snap Key、1回/2回/3回/長押し）、
 カメラコントロール（Quick Button、1回/2回/長押し・スライド上下・半押し）、
 音量（長押し・2回押し）、同時押し（アクションボタン＋音量、音量＋カメラコントロール、
@@ -233,6 +244,49 @@ ColorOS向けのShizukuアプリ。ナビバー長押し・2回押し、電源�
   電源＋音量＋への割り当てを推奨としてUI／READMEで案内。
   構成キーの単／2回／長押し判定は抑止するが、電源キーの
   画面オン／オフと音量変化自体は止められない。実機未検証。
+
+- v0.5.0:
+  - 電源1回押し（power_single）トリガーを削除（単押しは画面オフに
+    なるため）。旧設定に残っていても無視される（上書き設定・
+    インポートでも破棄）。
+  - 同時押し「電源＋音量＋」の既定割り当てを「電源メニューを表示」
+    に変更（既定値のみ。保存済みの割り当ては上書きしない）。
+    アクション選択ダイアログは「なし」が一番上（上書き時は
+    「既定に従う」の次、「指定アプリを開く」はその次）。
+  - カメラコントロール長押しの修正。723（長押しコード）は実機で
+    来ず、722は短いパルスなので、721（強押し）／727（指検知）の
+    保持時間（長押し判定ms）で camera_long を判定する。保持中は
+    単押し／2回押しの確定を遅らせ、長押しが発火したら単押しは
+    出ない（保持を早く離せば単押し／2回押しとして解決）。
+    727だけ（指を置いただけ）では発火しない。723が来る端末では
+    従来通りドライバコードでも発火する。判定経路は診断ログに出る。
+  - ナビバー検知位置の調整（設定タブ「ナビバー検知位置」）：
+    検知帯の奥行き（50〜250%、既定100%）・幅（20〜100%、既定60%）・
+    位置ずれ（−30〜+30%、既定0%）。既定は従来の固定帯と同一で、
+    横向きでも回転に追随する。設定の書き出し／読み込み対応。
+  - 診断タブにリアルタイムイベントビューア：押されたキーコード・
+    デバイス名・判定結果、ナビバーのタッチ位置／判定、トリガー
+    発火をその場で表示（最新40件、コピー可）。未対応端末や新機種の
+    コード調査・バグ報告用。
+  - トグル系アクション（マナーモード／おやすみ／ライト／回転ロック／
+    画面録画／Wi-Fi／Bluetooth／常時点灯／NFC／テザリング／
+    懐中電灯の明るさ）のフィードバック強化：結果のトーストに加え、
+    ONは上昇ダブルパルス、OFFは低いシングルパルスで触覚でも
+    区別できる（振動設定OFF時は振動しない。失敗時は状態を断定
+    せず従来の失敗トーストのみ）。ライト切替にもトースト追加。
+    トグル時は汎用の発動振動／発動トーストと二重にならない。
+  - かこって検索の長押し演出：ナビバー長押し（および長押し
+    トリガーに割り当てた場合）の保持中、振動がだんだん強くなる
+    （独自実装。発火／キャンセル／移動で止まる。振動設定OFF時は
+    演出なし）。
+  - かこって検索は全画面時オフ（既定ONの設定「かこって検索は
+    ナビバー表示中だけ」）：ナビバー長押し／2回押しからかこって
+    検索（マクロ内含む）を発火するとき、ナビバー非表示
+    （全画面）なら抑止する。判定は `dumpsys window windows` の
+    NavigationBarウィンドウの可視状態で、判定できない端末では
+    従来通り発火して診断ログにフォールバックを残す。
+    電源2回押し等ナビバー以外からの発火は対象外。
+    実機未検証（全画面判定・保持判定・演出の体感）。
 
 ## クレジット / ライセンス
 

@@ -70,6 +70,11 @@ public class WatchService extends Service {
     static volatile boolean waiting = false;
     static volatile String message = I18n.t("停止中");
     static volatile String lastTrigger = "";
+    // Realtime key-event viewer (v0.5.0): newest last, capped.
+    // MainActivity registers keyEventListener while alive.
+    static final java.util.ArrayDeque<String> keyEvents =
+            new java.util.ArrayDeque<>();
+    static volatile java.util.function.Consumer<String> keyEventListener;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final java.util.Map<String, Boolean> torchState = new java.util.HashMap<>();
@@ -190,7 +195,7 @@ public class WatchService extends Service {
     static Shizuku.UserServiceArgs args(String pkg) {
         return new Shizuku.UserServiceArgs(
                 new ComponentName(pkg, KeyService.class.getName()))
-                .daemon(false).processNameSuffix("keys").debuggable(false).version(6);
+                .daemon(false).processNameSuffix("keys").debuggable(false).version(7);
     }
 
     static boolean shizukuReady() {
@@ -265,8 +270,15 @@ public class WatchService extends Service {
                     return;
                 }
                 lastTrigger = triggerId;
-                if (Config.prefs(WatchService.this).getBoolean("vibrate", true)) vibrate();
-                if (Config.prefs(WatchService.this)
+                // Toggle actions give their own ON/OFF haptic+toast
+                // once the result is known (v0.5.0), so skip the
+                // generic vibrate / feedback toast for them here.
+                boolean toggle = !handledInShell && isToggleAction(actionId);
+                if (!toggle
+                        && Config.prefs(WatchService.this).getBoolean("vibrate", true)) {
+                    vibrate();
+                }
+                if (!toggle && Config.prefs(WatchService.this)
                         .getBoolean("feedbackToast", false)) {
                     Toast.makeText(WatchService.this,
                             Config.triggerLabel(triggerId) + " → "
@@ -274,6 +286,27 @@ public class WatchService extends Service {
                             Toast.LENGTH_SHORT).show();
                 }
                 if (!handledInShell) execute(triggerId, actionId);
+            });
+        }
+
+        @Override public void onKeyEvent(String line) {
+            handler.post(() -> {
+                synchronized (keyEvents) {
+                    keyEvents.addLast(line);
+                    while (keyEvents.size() > 40) keyEvents.removeFirst();
+                }
+                java.util.function.Consumer<String> l = keyEventListener;
+                if (l != null) {
+                    try { l.accept(line); } catch (Throwable ignored) {}
+                }
+            });
+        }
+
+        @Override public void onHoldRamp(String triggerId, boolean start,
+                                         int durationMs) {
+            handler.post(() -> {
+                if (start) startHoldRamp(durationMs);
+                else stopHoldRamp();
             });
         }
 
@@ -779,6 +812,115 @@ public class WatchService extends Service {
         }
     }
 
+    // ---------- CTS hold ramp + toggle feedback (v0.5.0) ----------
+
+    private long rampEndsAt = 0;
+
+    /** Haptic crescendo while a CTS hold is in progress: one
+     *  waveform whose amplitude steps up over the hold duration
+     *  (original implementation; no overlay/visual surface is
+     *  available to a background service without extra permission,
+     *  so the visual side is the CTS UI itself / feedback toast). */
+    private void startHoldRamp(int durationMs) {
+        if (!Config.prefs(this).getBoolean("vibrate", true)) return;
+        Vibrator v = getSystemService(Vibrator.class);
+        if (v == null || !v.hasVibrator()) return;
+        int total = Math.max(120, Math.min(1000, durationMs));
+        int steps = Math.max(3, total / 60);
+        long[] timings = new long[steps + 1];
+        int[] amps = new int[steps + 1];
+        timings[0] = 0;
+        amps[0] = 0;
+        for (int i = 1; i <= steps; i++) {
+            timings[i] = total / steps;
+            // 40 -> 255 ramp
+            amps[i] = 40 + (215 * i) / steps;
+        }
+        rampEndsAt = System.currentTimeMillis() + total;
+        try {
+            VibrationEffect effect =
+                    VibrationEffect.createWaveform(timings, amps, -1);
+            if (Build.VERSION.SDK_INT >= 33) {
+                v.vibrate(effect, new VibrationAttributes.Builder()
+                        .setUsage(VibrationAttributes.USAGE_ACCESSIBILITY)
+                        .build());
+            } else {
+                v.vibrate(effect);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void stopHoldRamp() {
+        // Near/after the natural end the waveform is done and the
+        // fire-time vibrate may already be playing; cancelling then
+        // would kill that instead. Only cancel a ramp cut short
+        // (move-cancel / early release).
+        if (System.currentTimeMillis() > rampEndsAt - 40) return;
+        Vibrator v = getSystemService(Vibrator.class);
+        if (v != null) {
+            try { v.cancel(); } catch (Throwable ignored) {}
+        }
+        rampEndsAt = 0;
+    }
+
+    static boolean isToggleAction(String action) {
+        switch (action) {
+            case "sound_cycle":
+            case "dnd_toggle":
+            case "flashlight":
+            case "rotate_toggle":
+            case "screen_record":
+            case "wifi_toggle":
+            case "bluetooth_toggle":
+            case "keep_awake":
+            case "nfc_toggle":
+            case "hotspot_toggle":
+            case "torch_strength":
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /** ON = rising double pulse, OFF = single low pulse, so the
+     *  resulting state is readable by touch. Respects the vibrate
+     *  setting. Call only with a known result state. */
+    private void toggleHaptic(boolean on) {
+        if (!Config.prefs(this).getBoolean("vibrate", true)) return;
+        Vibrator v = getSystemService(Vibrator.class);
+        if (v == null || !v.hasVibrator()) return;
+        int base = Math.max(15, Config.prefs(this).getInt("vibrateMs", 28));
+        long[] timings;
+        int[] amps;
+        if (on) {
+            timings = new long[]{0, base, 40, base + 15};
+            amps = new int[]{0, 130, 0, 255};
+        } else {
+            timings = new long[]{0, base + 30};
+            amps = new int[]{0, 90};
+        }
+        try {
+            VibrationEffect effect =
+                    VibrationEffect.createWaveform(timings, amps, -1);
+            if (Build.VERSION.SDK_INT >= 33) {
+                v.vibrate(effect, new VibrationAttributes.Builder()
+                        .setUsage(VibrationAttributes.USAGE_ACCESSIBILITY)
+                        .build());
+            } else {
+                v.vibrate(effect);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    /** Toast (always, like the existing toggle toasts) + ON/OFF
+     *  haptic. Safe from any thread. */
+    private void toggleFeedback(String label, boolean on) {
+        handler.post(() -> {
+            Toast.makeText(this, label, Toast.LENGTH_SHORT).show();
+            toggleHaptic(on);
+        });
+    }
+
     // ---------- actions (app side) ----------
 
     private void execute(String triggerId, String action) {
@@ -1005,14 +1147,14 @@ public class WatchService extends Service {
                         .putBoolean("keepAwakeOn", true).apply();
                 shellSync("settings put system screen_off_timeout 2147483647");
                 diagLog("keep_awake on (orig timeout=" + orig + ")");
-                toastAsync(I18n.t("画面常時点灯 ON"));
+                toggleFeedback(I18n.t("画面常時点灯 ON"), true);
             } else {
                 int orig = Config.prefs(this).getInt("keepAwakeOrigTimeout", 30000);
                 if (orig <= 0 || orig == Integer.MAX_VALUE) orig = 30000;
                 shellSync("settings put system screen_off_timeout " + orig);
                 Config.prefs(this).edit().putBoolean("keepAwakeOn", false).apply();
                 diagLog("keep_awake off (timeout restored=" + orig + ")");
-                toastAsync(I18n.t("画面常時点灯 OFF"));
+                toggleFeedback(I18n.t("画面常時点灯 OFF"), false);
             }
         }).start();
     }
@@ -1035,8 +1177,8 @@ public class WatchService extends Service {
             boolean ok = on ? !"1".equals(after) : "1".equals(after);
             diagLog("nfc_toggle " + (on ? "on->off" : "off->on")
                     + " out=" + out + " after=" + after);
-            toastAsync(ok ? ("NFC " + (on ? "OFF" : "ON"))
-                    : I18n.t("NFC の切替に失敗"));
+            if (ok) toggleFeedback("NFC " + (on ? "OFF" : "ON"), !on);
+            else toastAsync(I18n.t("NFC の切替に失敗"));
         }).start();
     }
 
@@ -1069,8 +1211,9 @@ public class WatchService extends Service {
                     && !out.toLowerCase(java.util.Locale.US).contains("error")
                     && !out.contains("Exception")
                     && !out.toLowerCase(java.util.Locale.US).contains("unknown");
-            toastAsync(ok ? (I18n.t("テザリング ") + (on ? "OFF" : "ON"))
-                    : I18n.t("テザリングの切替に失敗"));
+            if (ok) {
+                toggleFeedback(I18n.t("テザリング ") + (on ? "OFF" : "ON"), !on);
+            } else toastAsync(I18n.t("テザリングの切替に失敗"));
         }).start();
     }
 
@@ -1162,7 +1305,7 @@ public class WatchService extends Service {
                 torchState.put(id, true);
                 torchLevel.put(id, next);
                 diagLog("torch_strength level=" + next + "/" + max);
-                toastAsync(I18n.t("懐中電灯の明るさ ") + next + "/" + max);
+                toggleFeedback(I18n.t("懐中電灯の明るさ ") + next + "/" + max, true);
                 return;
             }
             Toast.makeText(this, I18n.t("この端末は懐中電灯の明るさ調整に未対応"),
@@ -1275,7 +1418,7 @@ public class WatchService extends Service {
             if (alive) {
                 shellSync("kill -INT " + pid + "; rm -f " + pidFile);
                 diagLog("screen_record stopped pid=" + pid);
-                toastAsync(I18n.t("画面録画を停止した（Movies/ColorKeys）"));
+                toggleFeedback(I18n.t("画面録画を停止した（Movies/ColorKeys）"), false);
                 return;
             }
             String ts = new java.text.SimpleDateFormat("yyyyMMdd_HHmmss",
@@ -1286,7 +1429,7 @@ public class WatchService extends Service {
                     + "' >/dev/null 2>&1 & echo $! > " + pidFile + "; cat "
                     + pidFile + ")");
             diagLog("screen_record started pid=" + out + " path=" + path);
-            toastAsync(I18n.t("画面録画を開始した（最大3分）"));
+            toggleFeedback(I18n.t("画面録画を開始した（最大3分）"), true);
         }).start();
     }
 
@@ -1313,7 +1456,8 @@ public class WatchService extends Service {
             diagLog("wifi_toggle " + (on ? "on->off" : "off->on") + " out=" + out);
             boolean ok = out != null && !out.toLowerCase(java.util.Locale.US)
                     .contains("error") && !out.contains("Exception");
-            toastAsync(ok ? ("Wi-Fi " + (on ? "OFF" : "ON")) : I18n.t("Wi-Fi の切替に失敗"));
+            if (ok) toggleFeedback("Wi-Fi " + (on ? "OFF" : "ON"), !on);
+            else toastAsync(I18n.t("Wi-Fi の切替に失敗"));
         }).start();
     }
 
@@ -1336,7 +1480,8 @@ public class WatchService extends Service {
             boolean ok = out != null && !out.toLowerCase(java.util.Locale.US)
                     .contains("error") && !out.contains("Exception")
                     && !out.toLowerCase(java.util.Locale.US).contains("unknown");
-            toastAsync(ok ? ("Bluetooth " + (on ? "OFF" : "ON")) : I18n.t("Bluetooth の切替に失敗"));
+            if (ok) toggleFeedback("Bluetooth " + (on ? "OFF" : "ON"), !on);
+            else toastAsync(I18n.t("Bluetooth の切替に失敗"));
         }).start();
     }
 
@@ -1578,13 +1723,15 @@ public class WatchService extends Service {
         try {
             am.setRingerMode(next);
             if (am.getRingerMode() == next) {
-                Toast.makeText(this, label, Toast.LENGTH_SHORT).show();
+                toggleFeedback(label,
+                        next == AudioManager.RINGER_MODE_NORMAL);
                 return;
             }
             throw new SecurityException("ringer mode unchanged");
         } catch (SecurityException se) {
             if (shell("cmd audio set-ringer-mode " + shellMode)) {
-                Toast.makeText(this, label, Toast.LENGTH_SHORT).show();
+                toggleFeedback(label,
+                        next == AudioManager.RINGER_MODE_NORMAL);
             } else {
                 Toast.makeText(this, I18n.t("Shizukuに接続していない"), Toast.LENGTH_SHORT).show();
             }
@@ -1595,8 +1742,8 @@ public class WatchService extends Service {
         int zen = Settings.Global.getInt(getContentResolver(), "zen_mode", 0);
         boolean enable = (zen == 0);
         if (shell("cmd notification set_dnd " + (enable ? "on" : "off"))) {
-            Toast.makeText(this, enable ? I18n.t("おやすみモード ON") : I18n.t("おやすみモード OFF"),
-                    Toast.LENGTH_SHORT).show();
+            toggleFeedback(enable ? I18n.t("おやすみモード ON")
+                    : I18n.t("おやすみモード OFF"), enable);
         } else {
             Toast.makeText(this, I18n.t("Shizukuに接続していない"), Toast.LENGTH_SHORT).show();
         }
@@ -1616,8 +1763,8 @@ public class WatchService extends Service {
                 Settings.System.ACCELEROMETER_ROTATION, 1);
         int next = (cur == 0) ? 1 : 0;
         if (shell("settings put system accelerometer_rotation " + next)) {
-            Toast.makeText(this, next == 1 ? I18n.t("画面の自動回転 ON") : I18n.t("画面回転ロック ON"),
-                    Toast.LENGTH_SHORT).show();
+            toggleFeedback(next == 1 ? I18n.t("画面の自動回転 ON")
+                    : I18n.t("画面回転ロック ON"), next == 1);
         } else {
             Toast.makeText(this, I18n.t("Shizukuに接続していない"), Toast.LENGTH_SHORT).show();
         }
@@ -1695,6 +1842,7 @@ public class WatchService extends Service {
                         boolean on = Boolean.TRUE.equals(torchState.get(id));
                         cm.setTorchMode(id, !on);
                         torchState.put(id, !on);
+                        toggleFeedback(I18n.t(!on ? "ライト ON" : "ライト OFF"), !on);
                         return;
                     }
                     if (fallbackId == null) fallbackId = id;
@@ -1704,6 +1852,7 @@ public class WatchService extends Service {
                 boolean on = Boolean.TRUE.equals(torchState.get(fallbackId));
                 cm.setTorchMode(fallbackId, !on);
                 torchState.put(fallbackId, !on);
+                toggleFeedback(I18n.t(!on ? "ライト ON" : "ライト OFF"), !on);
             }
         } catch (CameraAccessException | RuntimeException e) {
             Toast.makeText(this, I18n.t("ライトを切り替えられない（カメラ使用中など）"),
