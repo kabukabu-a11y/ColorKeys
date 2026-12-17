@@ -413,6 +413,7 @@ final class Config {
             case "autoStart":
             case "pocketGuard":
             case "feedbackToast":
+            case "islandFeedback":
             case "pausedAll":
             case "screenOffKeys": return v instanceof Boolean ? v : null;
             case "customAppPkg":

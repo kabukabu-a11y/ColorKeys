@@ -333,11 +333,11 @@ public class WatchService extends Service {
 
     private void hideIsland() {
         TextView tv = islandView;
-        islandView = null;
         if (tv == null) return;
         tv.animate().alpha(0f).scaleX(0.8f).scaleY(0.8f)
                 .setDuration(160)
                 .withEndAction(() -> {
+                    if (islandView == tv) islandView = null;
                     try {
                         WindowManager wm = getSystemService(
                                 WindowManager.class);
@@ -649,9 +649,16 @@ public class WatchService extends Service {
     }
 
     @Override public void onDestroy() {
-        handler.removeCallbacks(giveUpWaiting);
-        handler.removeCallbacks(rebind);
-        handler.removeCallbacks(bindTimeout);
+        handler.removeCallbacksAndMessages(null);
+        if (islandView != null) {
+            TextView tv = islandView;
+            islandView = null;
+            tv.animate().cancel();
+            try {
+                WindowManager wm = getSystemService(WindowManager.class);
+                if (wm != null) wm.removeView(tv);
+            } catch (Throwable ignored) {}
+        }
         waitingForShizuku = false;
         if (proximityRegistered && sensorManager != null) {
             sensorManager.unregisterListener(proximityListener);

@@ -3313,9 +3313,9 @@ public class KeyService extends IKeyService.Stub {
      *  in a process always applies, which is what re-applies the
      *  disable on service start. */
     private void syncCnWallet(boolean want) {
-        disableCnWallet = want;
         final String os = osProfile;
         synchronized (walletGuardGen) {
+            disableCnWallet = want;
             if (cnWalletApplying) return;
             if (cnWalletApplied != null && cnWalletApplied == want
                     && os.equals(cnWalletAppliedOs)) return;
@@ -3325,11 +3325,13 @@ public class KeyService extends IKeyService.Stub {
             // If a previous profile's packages are still disabled,
             // re-enable those first (profile switch mid-disable).
             String prevOs = cnWalletAppliedOs;
+            boolean reenabledPrev = false;
             if (Boolean.TRUE.equals(cnWalletApplied) && prevOs != null
                     && !prevOs.equals(os)) {
                 for (String pkg : OsProfile.walletPkgs(prevOs)) {
                     shell("pm enable " + pkg);
                 }
+                reenabledPrev = true;
                 log("cn wallet: re-enabled " + prevOs
                         + " packages after profile switch");
             }
@@ -3352,18 +3354,27 @@ public class KeyService extends IKeyService.Stub {
                         .append(out == null || out.isEmpty()
                                 ? "(no output)" : out.trim());
             }
+            String[] pkgs = OsProfile.walletPkgs(os);
+            if (!want && pkgs.length == 0 && reenabledPrev) {
+                ok = true;
+            }
+            boolean resync = false;
+            boolean nextWant = false;
             synchronized (walletGuardGen) {
                 cnWalletApplying = false;
                 if (ok) {
                     cnWalletApplied = want;
                     cnWalletAppliedOs = os;
                 }
+                if (disableCnWallet != want || !os.equals(osProfile)) {
+                    resync = true;
+                    nextWant = disableCnWallet;
+                }
             }
             log("cn wallet " + (want ? "disable" : "enable") + " (" + os
                     + "): " + detail + (ok ? "" : " [unconfirmed]"));
             // A toggle flipped while the pm command ran: sync again.
-            if (disableCnWallet != want
-                    || !os.equals(osProfile)) syncCnWallet(disableCnWallet);
+            if (resync) syncCnWallet(nextWant);
         }, "ck-cn-wallet");
         t.setDaemon(true);
         t.start();
@@ -3404,13 +3415,20 @@ public class KeyService extends IKeyService.Stub {
             // press launched is already running and would look
             // pre-existing. Fall back to a fresh check when no
             // snapshot matches this press sequence.
-            boolean snap = walletSnapAt != 0
-                    && Math.abs(walletSnapAt - pressAt) <= 1000;
-            boolean wasRunning = snap ? walletSnapRunning
+            boolean snap;
+            boolean snapRunning;
+            String snapFg;
+            synchronized (walletGuardGen) {
+                snap = walletSnapAt != 0
+                        && Math.abs(walletSnapAt - pressAt) <= 1000;
+                snapRunning = walletSnapRunning;
+                snapFg = walletSnapFg;
+            }
+            boolean wasRunning = snap ? snapRunning
                     : anyWalletRunning();
             if (snap) {
                 log("wallet guard: first-press snapshot running=" + wasRunning
-                        + " fg=" + walletSnapFg);
+                        + " fg=" + snapFg);
             }
             // Pre-emptive removal: do not wait for the wallet to race
             // to the front. If the system path launches it after this,
