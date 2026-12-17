@@ -1,5 +1,7 @@
 package com.kabukabu.colorkeys;
 
+import java.util.concurrent.atomic.AtomicBoolean;
+
 import android.app.KeyguardManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -1041,28 +1043,48 @@ public class WatchService extends Service {
     /** App-side twin of KeyService.firePowerMenu (macro steps and
      *  test execution run here): synthetic power-key long-press via
      *  the shell service, falling back only on command errors. */
+    private final AtomicBoolean powerMenuBusy = new AtomicBoolean(false);
+
     private void showPowerMenu() {
         if (service == null) {
             Toast.makeText(this, I18n.t("Shizukuに接続していない"),
                     Toast.LENGTH_SHORT).show();
             return;
         }
+        if (!powerMenuBusy.compareAndSet(false, true)) return;
         new Thread(() -> {
-            String[] cmds = {
-                "input keyevent --longpress 26",
-                "input keyevent --longpress KEYCODE_POWER",
-                "cmd input keyevent --longpress 26",
-            };
-            for (String cmd : cmds) {
-                String out = shellSync(cmd);
-                boolean bad = out == null || out.toLowerCase(java.util.Locale.US)
-                        .matches(".*(error|exception|unknown|usage|invalid).*");
-                diagLog("power_menu: " + cmd + " -> "
-                        + (out == null || out.isEmpty() ? "(no output)" : out)
-                        + (bad ? " [failed, trying next]" : ""));
-                if (!bad) return;
+            try {
+                try { Thread.sleep(150); } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+                String lp = shellSync("settings get global power_button_long_press");
+                boolean longPressIsMenu = "1".equals(lp == null ? "" : lp.trim());
+                diagLog("power_menu: power_button_long_press=" + lp);
+                String[] cmds = longPressIsMenu ? new String[] {
+                    "input keyevent --longpress 26",
+                    "input keycombination 26 24",
+                    "input keyevent --longpress KEYCODE_POWER",
+                    "cmd input keyevent --longpress 26",
+                } : new String[] {
+                    "input keycombination 26 24",
+                    "input keyevent --longpress 26",
+                    "input keyevent --longpress KEYCODE_POWER",
+                    "cmd input keyevent --longpress 26",
+                };
+                for (String cmd : cmds) {
+                    String out = shellSync(cmd);
+                    boolean bad = out == null || out.toLowerCase(java.util.Locale.US)
+                            .matches(".*(error|exception|unknown|usage|invalid).*");
+                    diagLog("power_menu: " + cmd + " -> "
+                            + (out == null || out.isEmpty() ? "(no output)" : out)
+                            + (bad ? " [failed, trying next]" : ""));
+                    if (!bad) return;
+                }
+                diagLog("power_menu: all routes failed");
+            } finally {
+                powerMenuBusy.set(false);
             }
-            diagLog("power_menu: all routes failed");
         }).start();
     }
 

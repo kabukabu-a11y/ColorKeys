@@ -17,6 +17,16 @@ The UI is available in Japanese and English (Settings → Language).
 > fully work. Shizuku is required; allowing auto-start and exempting the
 > app from battery optimization in ColorOS settings is recommended.
 
+v0.5.1: power-menu reliability fix. Firing waits until the physical
+Power/Volume keys are released (up to 900 ms, then 100 ms settle)
+so the synthetic event does not collide with a held chord, and
+re-entry while a power-menu attempt is running is skipped. The
+route order now reads `power_button_long_press`: when power
+long-press is not the menu (e.g. routed to an assistant),
+`input keycombination 26 24` (Power+Volume Up global-actions
+chord) is tried before `input keyevent --longpress 26`. The same
+logic applies to macro steps / test execution.
+
 v0.5.0: power single-press trigger removed; Power+Volume Up chord
 now defaults to the power menu; action picker lists "None" first;
 camera-control long press is judged from 721/727 hold time (723
@@ -287,6 +297,18 @@ ColorOS向けのShizukuアプリ。ナビバー長押し・2回押し、電源�
     従来通り発火して診断ログにフォールバックを残す。
     電源2回押し等ナビバー以外からの発火は対象外。
     実機未検証（全画面判定・保持判定・演出の体感）。
+
+- v0.5.1:
+  - 電源メニューの安定化。発火前に物理キー（電源／音量上下）が
+    離れるまで最大900ms待ってから100ms置いて送るので、同時押し
+    保持中の合成イベント衝突を避ける。実行中の再入はスキップ
+    （二重トグル防止）。
+  - 経路順の変更: `power_button_long_press` を読み、電源長押しが
+    メニューでない場合（アシスタント直結等）は
+    `input keycombination 26 24`（電源＋音量上のグローバル
+    アクション同時押し）を先に試し、失敗時に
+    `input keyevent --longpress 26` 等へフォールバックする。
+    マクロ内・テスト実行（app側）も同じ経路。実機未検証。
 
 ## クレジット / ライセンス
 

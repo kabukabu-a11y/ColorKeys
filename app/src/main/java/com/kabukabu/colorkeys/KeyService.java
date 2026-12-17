@@ -28,6 +28,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -3457,23 +3458,64 @@ public class KeyService extends IKeyService.Stub {
      *  output is logged. Note the physical power press that fired
      *  this may already have toggled the screen -- that system
      *  behaviour cannot be stopped from observation-only key reading. */
+    private final AtomicBoolean powerMenuBusy = new AtomicBoolean(false);
+
     private boolean firePowerMenu() {
+        if (!powerMenuBusy.compareAndSet(false, true)) {
+            log("power_menu: already running, skipped");
+            return true;
+        }
         Thread t = new Thread(() -> {
-            String[] cmds = {
-                "input keyevent --longpress 26",
-                "input keyevent --longpress KEYCODE_POWER",
-                "cmd input keyevent --longpress 26",
-            };
-            for (String cmd : cmds) {
-                String out = shell(cmd);
-                boolean bad = out == null || out.toLowerCase(Locale.US)
-                        .matches(".*(error|exception|unknown|usage|invalid).*");
-                log("power_menu: " + cmd + " -> "
-                        + (out == null || out.isEmpty() ? "(no output)" : out.trim())
-                        + (bad ? " [failed, trying next]" : ""));
-                if (!bad) return;
+            try {
+                // Wait for physical keys (especially chord_power_vol_up)
+                // to be released so the synthetic power event does not
+                // collide with held Power / Volume keys.
+                long deadline = SystemClock.elapsedRealtime() + 900;
+                while (alive && SystemClock.elapsedRealtime() < deadline) {
+                    if (!heldCodes.containsKey(KEY_POWER)
+                            && !heldCodes.containsKey(KEY_VOLUMEUP)
+                            && !heldCodes.containsKey(KEY_VOLUMEDOWN)) {
+                        break;
+                    }
+                    try { Thread.sleep(25); } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                }
+                try { Thread.sleep(100); } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+                String lp = shell("settings get global power_button_long_press");
+                boolean longPressIsMenu = "1".equals(lp == null ? "" : lp.trim());
+                log("power_menu: power_button_long_press=" + lp);
+                // If power long-press is routed to an assistant (not 1),
+                // try Power+VolUp keycombination first (Android 12+ global
+                // actions chord) before falling back to --longpress 26.
+                String[] cmds = longPressIsMenu ? new String[] {
+                    "input keyevent --longpress 26",
+                    "input keycombination 26 24",
+                    "input keyevent --longpress KEYCODE_POWER",
+                    "cmd input keyevent --longpress 26",
+                } : new String[] {
+                    "input keycombination 26 24",
+                    "input keyevent --longpress 26",
+                    "input keyevent --longpress KEYCODE_POWER",
+                    "cmd input keyevent --longpress 26",
+                };
+                for (String cmd : cmds) {
+                    String out = shell(cmd);
+                    boolean bad = out == null || out.toLowerCase(Locale.US)
+                            .matches(".*(error|exception|unknown|usage|invalid).*");
+                    log("power_menu: " + cmd + " -> "
+                            + (out == null || out.isEmpty() ? "(no output)" : out.trim())
+                            + (bad ? " [failed, trying next]" : ""));
+                    if (!bad) return;
+                }
+                log("power_menu: all routes failed");
+            } finally {
+                powerMenuBusy.set(false);
             }
-            log("power_menu: all routes failed");
         }, "ck-power-menu");
         t.setDaemon(true);
         t.start();
