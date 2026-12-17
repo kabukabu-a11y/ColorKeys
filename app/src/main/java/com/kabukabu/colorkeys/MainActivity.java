@@ -1833,15 +1833,19 @@ public class MainActivity extends Activity {
                 this::pickExcludedAppsDialog));
         page.addView(smartCard);
 
-        // ColorOS wallet hard disable (opt-in, default off, ColorOS only)
+        // CN wallet hard disable (opt-in, default off; shown for
+        // every profile that has wallet candidates)
         LinearLayout walletCard = card();
-        if (!OsProfile.walletGuard(OsProfile.current(this))) {
+        String walletOs = OsProfile.current(this);
+        if (!OsProfile.walletGuard(walletOs)) {
             walletCard.setVisibility(View.GONE);
         }
         walletCard.addView(sectionHeader(I18n.t("電源2回押しと中華ウォレット")));
         walletCard.addView(label(
                 I18n.t("電源2回押し／3回押しにアクションを設定していると、発火と同時に")
-                + I18n.t("中華ウォレット（com.finshell.wallet）を強制終了して、")
+                + I18n.t("中華ウォレット（")
+                + String.join(", ", OsProfile.walletPkgs(walletOs))
+                + I18n.t("）を強制終了して、")
                 + I18n.t("約2.5秒見張って再起動したらまた止めるよ。")
                 + I18n.t("ウォレットを開く割り当てのときは除去しない。"),
                 12.5f, true));
@@ -1883,6 +1887,20 @@ public class MainActivity extends Activity {
         card.addView(switchRow("vibrate", true, I18n.t("発動時にバイブレーション"), null));
         card.addView(switchRow("feedbackToast", false,
                 I18n.t("発動時にトースト表示"), I18n.t("「トリガー → アクション」を短く表示する")));
+        card.addView(switchRow("islandFeedback", true,
+                I18n.t("発動時に島表示"),
+                I18n.t("画面上部に小さな島型ポップアップを約1秒表示（オーバーレイ許可が必要）")));
+        if (!Settings.canDrawOverlays(this)) {
+            card.addView(tonalButton(I18n.t("島表示のオーバーレイを許可"), () -> {
+                try {
+                    startActivity(new Intent(
+                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            Uri.parse("package:" + getPackageName())));
+                } catch (Exception e) {
+                    toast(I18n.t("設定を開けなかった"));
+                }
+            }));
+        }
 
         hapticStyleLabel = label("", 13.5f, false);
         updateHapticStyleLabel();

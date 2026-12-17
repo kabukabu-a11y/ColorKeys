@@ -18,16 +18,21 @@ The UI is available in Japanese and English (Settings → Language).
 > app from battery optimization in ColorOS settings is recommended.
 
 v0.6.0: multi-OS profiles (ColorOS / OriginOS / HyperOS, auto-detected
-at setup, switchable from the header badge; wallet guard and
-camera-control are ColorOS-only, autostart guidance is per-OS);
+at setup, switchable from the header badge; the CN wallet guard
+covers each ROM's wallet -- ColorOS com.finshell.wallet, OriginOS
+com.vivo.wallet, HyperOS com.mipay.wallet / com.xiaomi.pass --
+camera-control is ColorOS-only, autostart guidance is per-OS);
 connection modes beyond Shizuku -- root (libsu) and wireless
 debugging self-connection (pair with this device's own adbd, no PC);
 initial setup wizard; nav-bar band adjustment special UI with a
 preview and an optional on-screen overlay of the real detection
 band; liquid glass widened (AndroidLiquidGlassView 1.0.5, full
 refraction/dispersion treatment on Android 17+, translucent fallback
-below API 33). OriginOS/HyperOS autostart screens and the wireless
-mode are not yet verified on a real device.
+below API 33). Trigger-fire feedback also gets an optional
+Dynamic-Island-style pill at the top of the screen (about a
+second, needs overlay permission). OriginOS/HyperOS autostart
+screens, the per-OS wallet candidates and the wireless mode are
+not yet verified on a real device.
 
 v0.5.1: power-menu reliability fix. Firing waits until the physical
 Power/Volume keys are released (up to 900 ms, then 100 ms settle)
@@ -139,7 +144,10 @@ ColorOS向けのShizukuアプリ。ナビバー長押し・2回押し、電源�
   secure設定で無効化し、2回目の押下時点で即発動する（3回押し割り当て時は
   上記の通り確定が遅れる）。ColorOS独自の
   クイックサービス経路でウォレットが出る場合に備えて、電源2回押し／
-  3回押しの発火と同時に中華ウォレット（com.finshell.wallet）を
+  3回押しの発火と同時に中華ウォレット（OS別候補：ColorOS
+  com.finshell.wallet／OriginOS com.vivo.wallet／HyperOS
+  com.mipay.wallet・com.xiaomi.pass。vivo／Xiaomi分は公開情報
+  ベースで実機未検証。NFC/eSEサービス自体は対象外）を
   別スレッドで即force-stopし（前面化を待たない。起動先の起動は
   遅らせない）、その後約2.5秒見張って、再起動して前面に出たら
   またforce-stopして意図した起動先（カメラ／指定アプリ。
@@ -151,8 +159,9 @@ ColorOS向けのShizukuアプリ。ナビバー長押し・2回押し、電源�
   そのまま。ウォレットアプリ側の「双击电源键打开刷卡」はONのまま
   使うこと（OFFにすると2回目の押下で画面オフになる）。
   設定タブの任意トグル「中華ウォレットを完全に無効化」（既定OFF）を
-  ONにすると `pm disable-user --user 0 com.finshell.wallet` で
-  パッケージ自体を無効化する。ウォレットアプリ自体が使えなくなり
+  ONにすると `pm disable-user --user 0 <候補パッケージ>` で
+  OS別候補パッケージ自体を無効化する（存在しない候補は失敗を
+  無視。OSプロファイル切替時は旧プロファイル分を自動で戻す）。ウォレットアプリ自体が使えなくなり
   NFC決済等に影響する可能性がある。サービス停止では戻らず、
   トグルOFF（`pm enable`）でいつでも戻せる。ONの間はウォレットを
   開く割り当てでも開けない。サービス開始時にONなら再適用する。
@@ -325,7 +334,10 @@ ColorOS向けのShizukuアプリ。ナビバー長押し・2回押し、電源�
 - v0.6.0:
   - マルチOS対応：ColorOS / OriginOS / HyperOS のOSプロファイル。
     初期セットアップでメーカー／ROMプロパティから自動判定し、
-    左上のバッジから手動切替も可。中華ウォレット見張りと
+    左上のバッジから手動切替も可。中華ウォレット見張り・
+    無効化トグルはOS別候補（ColorOS com.finshell.wallet／
+    OriginOS com.vivo.wallet／HyperOS com.mipay.wallet・
+    com.xiaomi.pass。vivo／Xiaomi分は実機未検証）、
     カメラコントロール排他取得はColorOSのみ。OriginOS/HyperOSでは
     カメラ／Snap系トリガーを非表示にし、端末固有キーは学習で
     コードを記録する受け口を用意（アクションキーのコードは実機確認）。
@@ -339,6 +351,9 @@ ColorOS向けのShizukuアプリ。ナビバー長押し・2回押し、電源�
     起動、PC不要）。実機未検証。
   - 初期セットアップ画面（初回起動時。OS判定結果の確認、接続方式
     選択、権限・自動起動案内。設定からやり直し可）。
+  - 島表示：トリガー発動時に画面上部へ小さな島型ポップアップ
+    （アクション名、約1.1秒で自動消去。設定でON/OFF、既定ON。
+    オーバーレイ許可がない場合は出ないだけ）。
   - バー位置調整の特別UI：検知帯をプレビューに重ねて表示しながら
     スライダー調整。オーバーレイ許可時は実画面の下端にも重ねられる。
   - ガラス適応拡大：AndroidLiquidGlassView 1.0.5へ更新。

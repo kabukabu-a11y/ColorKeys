@@ -52,6 +52,13 @@ import android.view.Display;
 import android.view.KeyEvent;
 import android.view.Surface;
 import android.widget.Toast;
+import android.widget.TextView;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowManager;
+import android.graphics.PixelFormat;
+import android.graphics.drawable.GradientDrawable;
 import rikka.shizuku.Shizuku;
 import com.topjohnwu.superuser.Shell;
 import com.topjohnwu.superuser.ipc.RootService;
@@ -259,6 +266,86 @@ public class WatchService extends Service {
         try { return Shizuku.pingBinder(); } catch (Throwable t) { return false; }
     }
 
+    // ---- island feedback (v0.6.0): a small Dynamic-Island-style
+    // pill at the top of the screen on trigger fire, auto-dismissed
+    // after ~1.1 s. Needs the overlay permission; without it this
+    // silently does nothing and never blocks the action. Glass-like
+    // translucent dark pill (real liquid-glass backdrop binding is
+    // not available for a standalone overlay window).
+    private TextView islandView;
+    private final Runnable islandDismiss = this::hideIsland;
+
+    private int dp(int v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+
+    private void showIsland(String text) {
+        if (!Settings.canDrawOverlays(this)) return;
+        WindowManager wm = getSystemService(WindowManager.class);
+        if (wm == null) return;
+        handler.removeCallbacks(islandDismiss);
+        try {
+            if (islandView == null) {
+                TextView tv = new TextView(this);
+                tv.setTextColor(0xFFFFFFFF);
+                tv.setTextSize(13.5f);
+                tv.setSingleLine(true);
+                tv.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                tv.setPadding(dp(16), dp(8), dp(16), dp(8));
+                GradientDrawable bg = new GradientDrawable();
+                bg.setShape(GradientDrawable.RECTANGLE);
+                bg.setCornerRadius(dp(24));
+                bg.setColor(0xB3141418);
+                bg.setStroke(dp(1), 0x33FFFFFF);
+                tv.setBackground(bg);
+                tv.setElevation(dp(6));
+                WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                                | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                                | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                        PixelFormat.TRANSLUCENT);
+                lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+                lp.y = dp(12);
+                tv.setText(text);
+                wm.addView(tv, lp);
+                islandView = tv;
+                tv.setScaleX(0.7f);
+                tv.setScaleY(0.7f);
+                tv.setAlpha(0f);
+                tv.animate().scaleX(1f).scaleY(1f).alpha(1f)
+                        .setDuration(180).start();
+            } else {
+                islandView.setText(text);
+                islandView.animate().cancel();
+                islandView.setAlpha(1f);
+                islandView.setScaleX(1f);
+                islandView.setScaleY(1f);
+            }
+        } catch (Throwable t) {
+            islandView = null;
+            return;
+        }
+        handler.postDelayed(islandDismiss, 1100);
+    }
+
+    private void hideIsland() {
+        TextView tv = islandView;
+        islandView = null;
+        if (tv == null) return;
+        tv.animate().alpha(0f).scaleX(0.8f).scaleY(0.8f)
+                .setDuration(160)
+                .withEndAction(() -> {
+                    try {
+                        WindowManager wm = getSystemService(
+                                WindowManager.class);
+                        if (wm != null) wm.removeView(tv);
+                    } catch (Throwable ignored) {}
+                }).start();
+    }
+
     private final IActionCallback callback = new IActionCallback.Stub() {
         @Override public void onTrigger(String triggerId, String actionId,
                                         boolean handledInShell) {
@@ -281,6 +368,10 @@ public class WatchService extends Service {
                 if (!toggle
                         && Config.prefs(WatchService.this).getBoolean("vibrate", true)) {
                     vibrate();
+                }
+                if (Config.prefs(WatchService.this)
+                        .getBoolean("islandFeedback", true)) {
+                    showIsland(Config.actionLabel(actionId));
                 }
                 if (!toggle && Config.prefs(WatchService.this)
                         .getBoolean("feedbackToast", false)) {

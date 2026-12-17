@@ -549,7 +549,7 @@ final class Config {
             o.put("osProfile", OsProfile.current(c));
             // Tri-state: only send a value once the user has touched
             // the toggle, so a fresh install never enables/disables
-            // the ColorOS wallet package on its own.
+            // the CN wallet packages on its own.
             if (p.contains("disableCnWallet")) {
                 o.put("disableCnWallet", p.getBoolean("disableCnWallet", false));
             } else {

@@ -84,8 +84,37 @@ final class OsProfile {
 
     // ---- feature availability per profile ----
 
-    /** CN wallet (com.finshell.wallet) race guard: ColorOS only. */
-    static boolean walletGuard(String os) { return COLOROS.equals(os); }
+    /**
+     * CN wallet packages that race power double/triple press, per OS.
+     * All three ROMs open their wallet on power double press:
+     * ColorOS com.finshell.wallet ("双击电源键打开刷卡" in the wallet
+     * app, verified on the user's Find X9 Ultra); OriginOS
+     * com.vivo.wallet (vivo钱包 "双击电源键快捷刷卡", wallet-app
+     * setting, public sources 2026-12-17, not verified on-device);
+     * HyperOS com.mipay.wallet (小米钱包/Mi Pay, system shortcut
+     * "double_click_power_key=mi_pay") plus com.xiaomi.pass
+     * (小米卡包, the card-pack UI on some builds; candidate only).
+     * The NFC/eSE service packages (e.g. com.miui.tsmclient) are
+     * deliberately NOT listed: force-stopping or disabling those
+     * would break NFC payment itself, not just the wallet UI.
+     */
+    static String[] walletPkgs(String os) {
+        switch (os) {
+            case COLOROS: return new String[]{"com.finshell.wallet"};
+            case ORIGINOS: return new String[]{"com.vivo.wallet"};
+            case HYPEROS: return new String[]{
+                    "com.mipay.wallet", "com.xiaomi.pass"};
+            default: return new String[0];
+        }
+    }
+
+    /** CN wallet race guard applies wherever a wallet candidate exists. */
+    static boolean walletGuard(String os) { return walletPkgs(os).length > 0; }
+
+    static boolean isWalletCandidate(String os, String pkg) {
+        for (String w : walletPkgs(os)) if (w.equals(pkg)) return true;
+        return false;
+    }
 
     /** Spruce camera-control codes 720-728: OPPO/OnePlus hardware. */
     static boolean cameraControl(String os) { return COLOROS.equals(os); }

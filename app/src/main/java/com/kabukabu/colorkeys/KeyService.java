@@ -100,7 +100,7 @@ public class KeyService extends IKeyService.Stub {
     private volatile long walletSnapAt = 0;
     private volatile boolean walletSnapRunning = false;
     private volatile String walletSnapFg = "";
-    // Optional hard disable of the ColorOS wallet (settings toggle,
+    // Optional hard disable of the CN wallet (settings toggle,
     // default off): pm disable-user / pm enable, synced from configure.
     // cnWalletApplied is null until this process has synced once, so a
     // never-touched toggle (JSON null) leaves the package alone, while
@@ -108,6 +108,10 @@ public class KeyService extends IKeyService.Stub {
     // service deliberately does not undo it; the toggle is the way back.
     private volatile boolean disableCnWallet = false;
     private volatile Boolean cnWalletApplied = null;
+    // Profile the applied state belongs to, so switching OS profile
+    // re-enables the old profile's wallet packages instead of
+    // leaving them disabled under a profile that no longer lists them.
+    private volatile String cnWalletAppliedOs = null;
     private boolean cnWalletApplying = false;
     private volatile int timeStartMin = 22 * 60;
     private volatile int timeEndMin = 7 * 60;
@@ -154,7 +158,30 @@ public class KeyService extends IKeyService.Stub {
     // forwarding device is created with the system "uinput" shell tool.
     private static final int EVIOCGRAB = 0x40044590;
     private static final String FORWARD_DEVICE_NAME = "ColorKeysForward";
-    private static final String WALLET_PKG = "com.finshell.wallet";
+    // CN wallet candidates come from OsProfile.walletPkgs(osProfile):
+    // ColorOS com.finshell.wallet, OriginOS com.vivo.wallet,
+    // HyperOS com.mipay.wallet / com.xiaomi.pass.
+    private String[] walletPkgs() { return OsProfile.walletPkgs(osProfile); }
+
+    private boolean anyWalletRunning() {
+        for (String pkg : walletPkgs()) {
+            if (processRunning(pkg)) return true;
+        }
+        return false;
+    }
+
+    private void forceStopWallets() {
+        StringBuilder cmd = new StringBuilder();
+        for (String pkg : walletPkgs()) {
+            if (cmd.length() > 0) cmd.append("; ");
+            cmd.append("am force-stop ").append(pkg);
+        }
+        if (cmd.length() > 0) shell(cmd.toString());
+    }
+
+    private String walletPkgsLabel() {
+        return String.join(", ", walletPkgs());
+    }
     private static final String STILL_IMAGE_CAMERA =
             "android.media.action.STILL_IMAGE_CAMERA";
     // OPPO/OnePlus "Spruce" Quick Button synthesized codes
@@ -332,7 +359,10 @@ public class KeyService extends IKeyService.Stub {
             // touch the package (unless this process disabled it and
             // the setting vanished via import/reset, then re-enable).
             if (!OsProfile.walletGuard(osProfile)) {
-                // Non-ColorOS: never touch the wallet package.
+                // No wallet candidate for this profile: never touch
+                // any wallet package, but undo a disable applied
+                // under a previous profile.
+                if (Boolean.TRUE.equals(cnWalletApplied)) syncCnWallet(false);
             } else if (o.has("disableCnWallet") && !o.isNull("disableCnWallet")) {
                 syncCnWallet(o.optBoolean("disableCnWallet", false));
             } else if (Boolean.TRUE.equals(cnWalletApplied)) {
@@ -3132,7 +3162,8 @@ public class KeyService extends IKeyService.Stub {
         return route;
     }
 
-    private static boolean isWalletPkg(String pkg) {
+    private boolean isWalletPkg(String pkg) {
+        if (OsProfile.isWalletCandidate(osProfile, pkg)) return true;
         String lower = pkg.toLowerCase(Locale.US);
         return lower.contains("wallet")
                 || "com.google.android.apps.nbu.paisa.user".equals(lower);
@@ -3172,7 +3203,7 @@ public class KeyService extends IKeyService.Stub {
      *  second press is normally far enough away for this to land). */
     private void snapshotWalletState(final long pressAt) {
         Thread t = new Thread(() -> {
-            boolean running = processRunning(WALLET_PKG);
+            boolean running = anyWalletRunning();
             String fg = foregroundPackage();
             synchronized (walletGuardGen) {
                 if (pressAt < walletSnapAt) return; // newer snapshot won
@@ -3275,7 +3306,7 @@ public class KeyService extends IKeyService.Stub {
         if (bad && mode != 0) shell(base);
     }
 
-    /** Sync the optional hard disable of the ColorOS wallet package.
+    /** Sync the optional hard disable of the CN wallet packages.
      *  Runs the pm command on its own thread (configure must not block
      *  on it) and records the result in the diagnostics log. Repeated
      *  configure pushes with the same value are no-ops; the first sync
@@ -3283,27 +3314,56 @@ public class KeyService extends IKeyService.Stub {
      *  disable on service start. */
     private void syncCnWallet(boolean want) {
         disableCnWallet = want;
+        final String os = osProfile;
         synchronized (walletGuardGen) {
             if (cnWalletApplying) return;
-            if (cnWalletApplied != null && cnWalletApplied == want) return;
+            if (cnWalletApplied != null && cnWalletApplied == want
+                    && os.equals(cnWalletAppliedOs)) return;
             cnWalletApplying = true;
         }
         Thread t = new Thread(() -> {
-            String cmd = want
-                    ? "pm disable-user --user 0 " + WALLET_PKG
-                    : "pm enable " + WALLET_PKG;
-            String out = shell(cmd);
-            boolean ok = out != null && (out.contains("disabled")
-                    || out.contains("enabled") || out.contains("new state"));
+            // If a previous profile's packages are still disabled,
+            // re-enable those first (profile switch mid-disable).
+            String prevOs = cnWalletAppliedOs;
+            if (Boolean.TRUE.equals(cnWalletApplied) && prevOs != null
+                    && !prevOs.equals(os)) {
+                for (String pkg : OsProfile.walletPkgs(prevOs)) {
+                    shell("pm enable " + pkg);
+                }
+                log("cn wallet: re-enabled " + prevOs
+                        + " packages after profile switch");
+            }
+            // Candidate list: a package that does not exist on this
+            // build (e.g. com.xiaomi.pass) just fails its pm call;
+            // success = at least one candidate confirmed.
+            boolean ok = false;
+            StringBuilder detail = new StringBuilder();
+            for (String pkg : OsProfile.walletPkgs(os)) {
+                String cmd = want
+                        ? "pm disable-user --user 0 " + pkg
+                        : "pm enable " + pkg;
+                String out = shell(cmd);
+                boolean thisOk = out != null && (out.contains("disabled")
+                        || out.contains("enabled")
+                        || out.contains("new state"));
+                ok = ok || thisOk;
+                if (detail.length() > 0) detail.append(" | ");
+                detail.append(pkg).append(": ")
+                        .append(out == null || out.isEmpty()
+                                ? "(no output)" : out.trim());
+            }
             synchronized (walletGuardGen) {
                 cnWalletApplying = false;
-                if (ok) cnWalletApplied = want;
+                if (ok) {
+                    cnWalletApplied = want;
+                    cnWalletAppliedOs = os;
+                }
             }
-            log("cn wallet " + (want ? "disable" : "enable") + ": "
-                    + (out == null || out.isEmpty() ? "(no output)" : out.trim())
-                    + (ok ? "" : " [unconfirmed]"));
+            log("cn wallet " + (want ? "disable" : "enable") + " (" + os
+                    + "): " + detail + (ok ? "" : " [unconfirmed]"));
             // A toggle flipped while the pm command ran: sync again.
-            if (disableCnWallet != want) syncCnWallet(disableCnWallet);
+            if (disableCnWallet != want
+                    || !os.equals(osProfile)) syncCnWallet(disableCnWallet);
         }, "ck-cn-wallet");
         t.setDaemon(true);
         t.start();
@@ -3347,7 +3407,7 @@ public class KeyService extends IKeyService.Stub {
             boolean snap = walletSnapAt != 0
                     && Math.abs(walletSnapAt - pressAt) <= 1000;
             boolean wasRunning = snap ? walletSnapRunning
-                    : processRunning(WALLET_PKG);
+                    : anyWalletRunning();
             if (snap) {
                 log("wallet guard: first-press snapshot running=" + wasRunning
                         + " fg=" + walletSnapFg);
@@ -3355,8 +3415,8 @@ public class KeyService extends IKeyService.Stub {
             // Pre-emptive removal: do not wait for the wallet to race
             // to the front. If the system path launches it after this,
             // the polling below catches the relaunch.
-            shell("am force-stop " + WALLET_PKG);
-            log("wallet guard: blind force-stop " + WALLET_PKG
+            forceStopWallets();
+            log("wallet guard: blind force-stop " + walletPkgsLabel()
                     + " trigger=" + triggerId + " action=" + action);
             int restores = 0;
             long end = SystemClock.elapsedRealtime() + 2500;
@@ -3369,9 +3429,7 @@ public class KeyService extends IKeyService.Stub {
                             + ") trigger=" + triggerId + " action=" + action
                             + "; force-stop + restore");
                     if (fg.matches("[A-Za-z0-9._]+")) shell("am force-stop " + fg);
-                    if (!WALLET_PKG.equals(fg)) {
-                        shell("am force-stop " + WALLET_PKG);
-                    }
+                    forceStopWallets();
                     // Cap re-fronting so a wallet that keeps relaunching
                     // cannot fight the intended app forever; the
                     // force-stops above continue for the whole watch.
@@ -3379,12 +3437,12 @@ public class KeyService extends IKeyService.Stub {
                         restoreAfterWallet(target, triggerId, action);
                         restores++;
                     }
-                } else if (round % 5 == 0 && processRunning(WALLET_PKG)) {
+                } else if (round % 5 == 0 && anyWalletRunning()) {
                     // Relaunched by the system path after the blind
                     // force-stop (or the stop has not landed yet).
                     log("wallet process (re)appeared trigger=" + triggerId
                             + " action=" + action + "; force-stop");
-                    shell("am force-stop " + WALLET_PKG);
+                    forceStopWallets();
                 }
                 round++;
                 try { Thread.sleep(40); } catch (InterruptedException e) { return; }
