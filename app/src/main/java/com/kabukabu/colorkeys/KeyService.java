@@ -995,6 +995,13 @@ public class KeyService extends IKeyService.Stub {
         private boolean onBar = false;
         private long lastTapUpAt = 0;
         private boolean rampActive = false;
+        // OriginOS: a nav-hold CTS fired while the finger is still
+        // down ends with the launcher in front after the search
+        // (device report 2026-12-17; with ColorKeys off the same
+        // long press never goes home). Hold the fire until release
+        // so the system gesture sequence is already finished.
+        private boolean pendingFire = false;
+        private long pendingDown = 0;
 
         TouchState(int maxX, int maxY) {
             this.maxX = maxX;
@@ -1058,12 +1065,25 @@ public class KeyService extends IKeyService.Stub {
                             downAt = SystemClock.elapsedRealtime();
                             startX = -1; startY = -1;
                             fired = false; cancelled = false; onBar = false;
+                            pendingFire = false; pendingDown = 0;
                         } else {
                             cancelled = true;
+                            pendingFire = false; pendingDown = 0;
                             stopRampLocked();
                         }
                     } else if (fingerCount() == 0) {
                         stopRampLocked();
+                        if (pendingFire && !cancelled) {
+                            long pd = pendingDown;
+                            pendingFire = false; pendingDown = 0;
+                            downAt = 0;
+                            log("nav hold released -> nav_hold fired"
+                                    + " (OriginOS CTS deferred)");
+                            emitKeyEvent("nav hold released -> nav_hold fired");
+                            fireTrigger("nav_hold", pd);
+                            break;
+                        }
+                        pendingFire = false; pendingDown = 0;
                         long now = SystemClock.elapsedRealtime();
                         long maxTapMs = 350L;
                         boolean tap = downAt != 0 && onBar && !fired && !cancelled
@@ -1094,8 +1114,12 @@ public class KeyService extends IKeyService.Stub {
         }
 
         synchronized void onFrame() {
-            if (downAt == 0 || fired || cancelled) return;
-            if (!screenInteractive || fingerCount() != 1) { cancelled = true; return; }
+            if (downAt == 0 || cancelled || (fired && !pendingFire)) return;
+            if (!screenInteractive || fingerCount() != 1) {
+                cancelled = true;
+                pendingFire = false; pendingDown = 0;
+                return;
+            }
             int s = -1;
             for (int i = 0; i < ids.length; i++) if (ids[i] >= 0) { s = i; break; }
             if (s < 0) return;
@@ -1125,10 +1149,22 @@ public class KeyService extends IKeyService.Stub {
                     emitHoldRamp("nav_hold", true, navHoldMs);
                 }
                 timer.schedule(() -> {
+                    boolean defer = OsProfile.ORIGINOS.equals(osProfile)
+                            && mayFireCts("nav_hold");
                     synchronized (TouchState.this) {
                         if (downAt != myDown || fired || cancelled || !screenInteractive) return;
                         fired = true;
                         stopRampLocked();
+                        if (defer) {
+                            pendingFire = true;
+                            pendingDown = myDown;
+                        }
+                    }
+                    if (defer) {
+                        log("nav hold reached; CTS deferred until release"
+                                + " (OriginOS, rot=" + rot + ")");
+                        emitKeyEvent("nav hold reached -> CTS on release");
+                        return;
                     }
                     log("nav hold fired (rot=" + rot + ")");
                     emitKeyEvent("nav hold -> nav_hold fired");
@@ -1143,6 +1179,7 @@ public class KeyService extends IKeyService.Stub {
                     emitKeyEvent("nav hold cancelled (moved)");
                 }
                 cancelled = true;
+                pendingFire = false; pendingDown = 0;
                 stopRampLocked();
             }
         }
@@ -3499,13 +3536,24 @@ public class KeyService extends IKeyService.Stub {
             if (show == null) throw new NoSuchMethodException("showSessionFromSession");
             Object r = null;
             if (show.getParameterCount() == 4) {
-                try {
-                    r = show.invoke(vims, null, args, flags, "hyperOS_home");
-                } catch (java.lang.reflect.InvocationTargetException e) {
-                    log("showSession(tag) threw: " + e.getCause());
-                }
-                if (!Boolean.TRUE.equals(r)) {
-                    r = show.invoke(vims, null, args, flags, null);
+                // "hyperOS_home" is MiCTS's HyperOS attribution tag.
+                // Only lead with it on HyperOS; elsewhere (OriginOS
+                // included) try the plain null tag first so a foreign
+                // home attribution cannot colour the session, and
+                // keep the tagged call as fallback.
+                String[] tags = OsProfile.HYPEROS.equals(osProfile)
+                        ? new String[]{"hyperOS_home", null}
+                        : new String[]{null, "hyperOS_home"};
+                for (String tag : tags) {
+                    try {
+                        r = show.invoke(vims, null, args, flags, tag);
+                    } catch (java.lang.reflect.InvocationTargetException e) {
+                        log("showSession(tag=" + tag + ") threw: "
+                                + e.getCause());
+                        r = null;
+                    }
+                    log("showSession tag=" + tag + " -> " + r);
+                    if (Boolean.TRUE.equals(r)) break;
                 }
             } else {
                 r = show.invoke(vims, null, args, flags);
