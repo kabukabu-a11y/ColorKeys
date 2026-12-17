@@ -65,6 +65,14 @@ public class KeyService extends IKeyService.Stub {
     private volatile boolean bluetoothConnected = false;
     private volatile boolean wifiConnected = false;
     private volatile long learnArmedAt = 0;
+    // Power-long wake guard: on OriginOS the release after a
+    // ColorKeys power long press can still be read by the system
+    // as a short press and black the screen (device report
+    // 2026-12-17). Observation-only reading cannot swallow the
+    // release, so watch briefly after the long press and wake
+    // the display again if it went off.
+    private volatile long powerLongWakeGen = 0;
+    private volatile long powerLongReleaseAt = 0;
 
     // config (pushed from the app)
     private volatile int codeSnap = 735;
@@ -2121,6 +2129,13 @@ public class KeyService extends IKeyService.Stub {
         }
         KeyState st = stateFor(code);
         if (value == 1 && "camera".equals(prefix)) armCameraHold(now, code);
+        if (value == 1 && "power".equals(prefix)) {
+            // A fresh power press cancels any wake guard still
+            // watching the previous long press, so an intentional
+            // short press to sleep is never fought.
+            powerLongWakeGen++;
+            powerLongReleaseAt = 0;
+        }
         if (value == 1) {
             // Chord: this key went down while a partner key is held.
             // Fires on the second key's DOWN; both keys' own
@@ -2310,6 +2325,9 @@ public class KeyService extends IKeyService.Stub {
                 st.singleFiredOnDown = false;
                 st.downAt = 0;
                 if (wasLong || wasDouble || wasTriple || wasInstant) {
+                    if (wasLong && "power".equals(prefix)) {
+                        powerLongReleaseAt = now;
+                    }
                     st.secondPress = false;
                     st.thirdPress = false;
                     return;
@@ -2890,6 +2908,13 @@ public class KeyService extends IKeyService.Stub {
                 return;
             }
         }
+        if ("power_long".equals(triggerId) && screenInteractive
+                && !"lock".equals(action) && !"power_menu".equals(action)
+                && !("macro".equals(action)
+                        && (macroContains(triggerId, "lock")
+                                || macroContains(triggerId, "power_menu")))) {
+            startPowerLongWakeGuard();
+        }
         log("trigger " + triggerId + " -> " + action
                 + ("default".equals(r.source) ? "" : " (" + r.source + ")"));
         emitKeyEvent("trigger " + triggerId + " -> " + action);
@@ -2934,6 +2959,61 @@ public class KeyService extends IKeyService.Stub {
         else if ("gemini".equals(action)) handled = fireGemini();
         else if ("power_menu".equals(action)) handled = firePowerMenu();
         notifyApp(triggerId, action, handled);
+    }
+
+    /** Watch the display from a power long press until shortly
+     *  after release; if the system blacks it on release (short
+     *  press reading), wake it again. A fresh power press bumps
+     *  the generation and cancels the watch. */
+    private void startPowerLongWakeGuard() {
+        final long gen = ++powerLongWakeGen;
+        Thread t = new Thread(() -> {
+            long start = SystemClock.elapsedRealtime();
+            int wakes = 0;
+            while (alive && gen == powerLongWakeGen) {
+                long now = SystemClock.elapsedRealtime();
+                long release = powerLongReleaseAt;
+                if (release != 0 && now - release > 1800) break;
+                if (release == 0 && now - start > 15000) break;
+                if (!displayOnNow()) {
+                    if (wakes >= 3) break;
+                    wakes++;
+                    log("power_long wake guard: display off after long"
+                            + " press, waking (" + wakes + ")");
+                    emitKeyEvent("power_long wake guard -> wakeup");
+                    shell("input keyevent 224");
+                    try { Thread.sleep(350); }
+                    catch (InterruptedException e) { return; }
+                    if (!displayOnNow()) {
+                        shell("cmd input keyevent KEYCODE_WAKEUP");
+                        try { Thread.sleep(350); }
+                        catch (InterruptedException e) { return; }
+                    }
+                    continue;
+                }
+                try { Thread.sleep(120); }
+                catch (InterruptedException e) { return; }
+            }
+        }, "ck-power-wake-guard");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /** Display on? The pushed flag can lag a screen-off, so ask
+     *  dumpsys power directly; unknown falls back to the flag. */
+    private boolean displayOnNow() {
+        String out = shell("dumpsys power"
+                + " | grep -E 'mWakefulness=|Display Power: state='"
+                + " | head -n 4");
+        if (out != null && !out.isEmpty()) {
+            if (out.contains("mWakefulness=Awake")
+                    || out.contains("state=ON")) return true;
+            if (out.contains("mWakefulness=Asleep")
+                    || out.contains("mWakefulness=Dozing")
+                    || out.contains("state=OFF")
+                    || out.contains("state=DOZE")) return false;
+        }
+        return screenInteractive;
     }
 
     private boolean cameraActionAssigned() {
