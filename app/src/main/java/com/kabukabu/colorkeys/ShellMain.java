@@ -18,13 +18,32 @@ import org.json.JSONObject;
  * Protocol: app -> daemon {"m":"configure","json":...} etc.;
  * daemon -> app {"cb":"onTrigger",...} callbacks and
  * {"id":n,"result":...} replies for value-returning calls.
+ *
+ * Security (TM-001): the abstract socket name is fixed and guessable,
+ * and the "shell" method runs arbitrary commands as shell uid, so
+ * every accepted connection is authenticated by peer credentials:
+ * only the ColorKeys app uid (passed as argv[0] by the app when it
+ * launches this daemon over adb) may connect. Without a valid uid
+ * argument the daemon refuses to start (fail closed). The socket
+ * name was bumped to v2 so a pre-fix daemon left running on the old
+ * unauthenticated v1 socket is never reused; the app best-effort
+ * sends it "destroy" on connect (see WirelessAdb).
  */
 public final class ShellMain {
-    static final String SOCKET_NAME = "colorkeys_shell_v1";
+    static final String SOCKET_NAME = "colorkeys_shell_v2";
+    static final String LEGACY_SOCKET_NAME = "colorkeys_shell_v1";
 
     private ShellMain() {}
 
     public static void main(String[] args) {
+        int appUid = -1;
+        try {
+            if (args.length > 0) appUid = Integer.parseInt(args[0]);
+        } catch (Throwable ignored) {}
+        if (appUid <= 0) {
+            System.err.println("ShellMain: app uid argument required");
+            return;
+        }
         try {
             KeyService service = new KeyService();
             LocalServerSocket server = new LocalServerSocket(SOCKET_NAME);
@@ -33,6 +52,12 @@ public final class ShellMain {
             while (true) {
                 LocalSocket socket = server.accept();
                 try {
+                    int peerUid = socket.getPeerCredentials().getUid();
+                    if (peerUid != appUid) {
+                        System.err.println("ShellMain: rejected peer uid "
+                                + peerUid);
+                        continue;
+                    }
                     serve(service, socket);
                 } catch (Throwable ignored) {
                 } finally {

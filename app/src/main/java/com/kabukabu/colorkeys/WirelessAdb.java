@@ -127,14 +127,21 @@ final class WirelessAdb {
             boolean ok = m.autoConnect(c, 15000);
             if (!ok) throw new IllegalStateException("adb autoConnect failed");
         }
+        // Kill a pre-fix daemon still listening on the legacy
+        // unauthenticated socket, if any (TM-001). Best effort: if
+        // something else squats that name, "destroy" is harmless.
+        killLegacyDaemon();
         // Launch the daemon unless it is already up.
         try {
             return new Proxy(c);
         } catch (Throwable notUp) {
             String apk = c.getApplicationInfo().sourceDir;
+            // argv[0] = our uid; the daemon only accepts peer
+            // connections from this uid (TM-001).
             String cmd = "CLASSPATH=" + apk
                     + " app_process /system/bin "
-                    + "com.kabukabu.colorkeys.ShellMain"
+                    + "com.kabukabu.colorkeys.ShellMain "
+                    + android.os.Process.myUid()
                     + " >/dev/null 2>&1 &";
             AdbStream stream = m.openStream("shell:" + cmd);
             try { stream.close(); } catch (Throwable ignored) {}
@@ -149,6 +156,26 @@ final class WirelessAdb {
                 }
             }
             throw new IllegalStateException("ShellMain did not start: " + last);
+        }
+    }
+
+    private static void killLegacyDaemon() {
+        LocalSocket s = null;
+        try {
+            s = new LocalSocket();
+            s.connect(new LocalSocketAddress(ShellMain.LEGACY_SOCKET_NAME,
+                    LocalSocketAddress.Namespace.ABSTRACT));
+            // Only the real legacy daemon runs as shell uid; do not
+            // talk to a squatter.
+            if (s.getPeerCredentials().getUid() == 2000) {
+                Writer w = new OutputStreamWriter(s.getOutputStream(),
+                        StandardCharsets.UTF_8);
+                w.write("{\"m\":\"destroy\"}\n");
+                w.flush();
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (s != null) try { s.close(); } catch (Throwable ignored) {}
         }
     }
 
@@ -167,6 +194,15 @@ final class WirelessAdb {
             socket = new LocalSocket();
             socket.connect(new LocalSocketAddress(ShellMain.SOCKET_NAME,
                     LocalSocketAddress.Namespace.ABSTRACT));
+            // The daemon runs as shell uid via adb. If the peer is
+            // anything else, another app is squatting the socket
+            // name: refuse to send it our config (TM-001).
+            int peerUid = socket.getPeerCredentials().getUid();
+            if (peerUid != 2000) {
+                try { socket.close(); } catch (Throwable ignored) {}
+                throw new IllegalStateException(
+                        "wireless daemon peer uid " + peerUid + " != shell");
+            }
             out = new OutputStreamWriter(socket.getOutputStream(),
                     StandardCharsets.UTF_8);
             BufferedReader in = new BufferedReader(new InputStreamReader(
