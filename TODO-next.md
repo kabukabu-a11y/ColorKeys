@@ -28,3 +28,4 @@ v0.5.0（versionCode 21）で以下を全て実装済み（2026-12-17）。
 # セキュリティ修正（2026-12-18、v0.6.0上書き・実機確認待ち）
 - [x] TM-001: ワイヤレスモードShellMainの抽象ソケットにピアuid認証（起動引数で自アプリuidを渡し、getPeerCredentialsで照合。uid引数なしは起動拒否）。ソケット名v2へ変更し、旧v1デーモンは接続時にdestroy。アプリ側もピアがshell uid(2000)でなければ接続拒否（ソケット名横取り対策）。rootモード（RootKeyService exported=false）・Shizuku経路は同問題なし。
 - [x] TM-002: 設定インポート確認ダイアログに危険項目を列挙（shell_cmd/intent/url/shortcutを直接・マクロ内・アプリ別/状況別上書きで割り当てたトリガーとその文字列、disableCnWallet=true）。危険項目がある時だけ警告文を追加し、通常の読み込みは従来通り。英語UI対応済み。実機確認待ち。
+- [x] TM-005: 診断ログ秘匿。shell_cmdはトリガー名と成否のみ記録しコマンド・出力は出さない。shortcutはパッケージ名のみ。KeyServiceのshell timeoutもコマンド全文を出さず長さのみ。intent/urlは元々診断ログに出ていないことを確認。実機確認待ち。

@@ -1735,8 +1735,11 @@ public class WatchService extends Service {
         }
         new Thread(() -> {
             String out = shellSync(cmd);
-            diagLog("shell_cmd " + triggerId + ": " + cmd
-                    + " -> " + (out == null ? "(failed)" : out));
+            // TM-005: diagnostics get pasted into public issues, so
+            // never log the user command or its output (may carry
+            // tokens); trigger and success/failure only.
+            diagLog("shell_cmd " + triggerId
+                    + (out == null ? " failed" : " ok"));
         }).start();
     }
 
@@ -1774,7 +1777,8 @@ public class WatchService extends Service {
                 Toast.makeText(this,
                         I18n.t("ショートカット起動にはホームアプリ権限が必要だよ"),
                         Toast.LENGTH_LONG).show();
-                diagLog("shortcut: no host permission for " + spec);
+                // TM-005: package only, not the full spec.
+                diagLog("shortcut: no host permission for " + pkg);
                 return;
             }
             java.util.List<ShortcutInfo> list = la.getShortcuts(

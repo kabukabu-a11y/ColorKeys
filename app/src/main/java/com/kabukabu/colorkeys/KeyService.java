@@ -509,7 +509,9 @@ public class KeyService extends IKeyService.Stub {
             try { p.getOutputStream().close(); } catch (Exception ignored) {}
             if (!p.waitFor(3, TimeUnit.SECONDS)) {
                 p.destroyForcibly();
-                log("shell timeout: " + cmd);
+                // TM-005: the command may be a user shell_cmd with
+                // secrets; diagnostics are pasted into public issues.
+                log("shell timeout (cmd len=" + cmd.length() + ")");
             }
             reader.join(500);
             synchronized (sb) { return sb.toString().trim(); }
