@@ -296,6 +296,13 @@ final class I18n {
         EN.put("いい？", "OK?");
         EN.put("読み込む", "Import");
         EN.put("設定を読み込んだ", "Settings imported");
+        EN.put("注意: この設定にはキー操作で実行される危険な項目が含まれているよ:", "Warning: these settings contain dangerous items that run on key presses:");
+        EN.put("（文字列未設定）", "(no string set)");
+        EN.put("（マクロ内）", "(in macro) ");
+        EN.put("アプリ別上書き ", "Per-app override ");
+        EN.put("状況別上書き ", "Per-context override ");
+        EN.put("他", "and ");
+        EN.put("件", " more");
         EN.put("トリガー割り当てや指定アプリも全部初期値に戻る。いい？", "Trigger assignments and specified apps will all reset to defaults. OK?");
         EN.put("戻す", "Reset");
         EN.put("初期状態に戻した", "Reset to defaults");

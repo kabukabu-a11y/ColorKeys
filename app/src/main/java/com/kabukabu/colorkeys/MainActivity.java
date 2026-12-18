@@ -2482,6 +2482,99 @@ public class MainActivity extends Activity {
         }
     }
 
+    // TM-002: an imported settings JSON is effectively code when it
+    // assigns shell_cmd / intent / url / shortcut actions (directly,
+    // inside a macro, or via per-app / per-context overrides; macro
+    // and override steps share the trigger's parameter strings), and
+    // disableCnWallet=true disables the wallet packages. List those
+    // items in the import confirmation so a shared settings file
+    // cannot smuggle them in behind a bare item count. Returns ""
+    // when nothing dangerous is present (dialog unchanged).
+    private static boolean isDangerousAction(String action) {
+        return "shell_cmd".equals(action) || "intent".equals(action)
+                || "url".equals(action) || "shortcut".equals(action);
+    }
+
+    private static String dangerParam(JSONObject clean, String action,
+                                      String trigger) {
+        String kind = "shell_cmd".equals(action) ? "shell" : action;
+        String v = clean.optString(kind + "_" + trigger, "");
+        if (v == null || v.isEmpty()) return I18n.t("（文字列未設定）");
+        return v.length() > 200 ? v.substring(0, 200) + "…" : v;
+    }
+
+    private static String dangerLine(JSONObject clean, String prefix,
+                                     String trigger, String action) {
+        return "・" + prefix + Config.triggerLabel(trigger) + " → "
+                + Config.actionLabel(action) + ": "
+                + dangerParam(clean, action, trigger);
+    }
+
+    private static void collectOverrideDangers(JSONObject clean,
+                                               String prefKey,
+                                               String prefix,
+                                               List<String> lines) {
+        String raw = clean.optString(prefKey, "");
+        if (raw == null || raw.isEmpty()) return;
+        try {
+            JSONObject root = new JSONObject(raw);
+            java.util.Iterator<String> outer = root.keys();
+            while (outer.hasNext()) {
+                String outerKey = outer.next();
+                JSONObject inner = root.optJSONObject(outerKey);
+                if (inner == null) continue;
+                String outerLabel = "appOverrides".equals(prefKey)
+                        ? outerKey : Config.contextLabel(outerKey);
+                java.util.Iterator<String> it = inner.keys();
+                while (it.hasNext()) {
+                    String trigger = it.next();
+                    String action = inner.optString(trigger, "");
+                    if (Config.isTrigger(trigger)
+                            && isDangerousAction(action)) {
+                        lines.add(dangerLine(clean,
+                                prefix + outerLabel + " / ",
+                                trigger, action));
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private static String importDangerWarning(JSONObject clean) {
+        List<String> lines = new ArrayList<>();
+        for (String[] t : Config.TRIGGERS) {
+            String trigger = t[0];
+            String action = clean.optString("action_" + trigger, "");
+            if (isDangerousAction(action)) {
+                lines.add(dangerLine(clean, "", trigger, action));
+            }
+            for (String[] step : Config.parseMacro(
+                    clean.optString("macro_" + trigger, ""))) {
+                if (isDangerousAction(step[0])) {
+                    lines.add(dangerLine(clean,
+                            I18n.t("（マクロ内）"), trigger, step[0]));
+                }
+            }
+        }
+        collectOverrideDangers(clean, "appOverrides",
+                I18n.t("アプリ別上書き "), lines);
+        collectOverrideDangers(clean, "contextOverrides",
+                I18n.t("状況別上書き "), lines);
+        if (clean.optBoolean("disableCnWallet", false)) {
+            lines.add("・" + I18n.t("中華ウォレットを完全に無効化") + ": ON");
+        }
+        if (lines.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder("\n\n");
+        sb.append(I18n.t("注意: この設定にはキー操作で実行される危険な項目が含まれているよ:"));
+        int shown = Math.min(lines.size(), 50);
+        for (int i = 0; i < shown; i++) sb.append("\n").append(lines.get(i));
+        if (lines.size() > shown) {
+            sb.append("\n・").append(I18n.t("他"))
+                    .append(lines.size() - shown).append(I18n.t("件"));
+        }
+        return sb.toString();
+    }
+
     private void importSettings() {
         ClipboardManager cm = getSystemService(ClipboardManager.class);
         CharSequence text = null;
@@ -2519,10 +2612,13 @@ public class MainActivity extends Activity {
             toast(I18n.t("読み込める設定が無かった"));
             return;
         }
+        String dangerWarning = importDangerWarning(clean);
         new AlertDialog.Builder(this)
                 .setTitle(I18n.t("設定を読み込む"))
                 .setMessage(clean.length() + I18n.t("件の設定で上書きする。")
                         + (skipped > 0 ? I18n.t("（読めない項目") + skipped + I18n.t("件は無視）") : "")
+                        + dangerWarning
+                        + (dangerWarning.isEmpty() ? "" : "\n\n")
                         + I18n.t("いい？"))
                 .setPositiveButton(I18n.t("読み込む"), (d, w) -> applyImported(clean))
                 .setNegativeButton(I18n.t("キャンセル"), null)
