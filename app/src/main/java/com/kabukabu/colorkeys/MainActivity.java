@@ -72,12 +72,18 @@ public class MainActivity extends Activity {
     private TextView heroTitle, heroSub, heroDot, heroStatusChip, diagView,
             eventView,
             setupStatus, defaultAppLabel, learnedCodesLabel, excludedAppsLabel,
-            hapticStyleLabel;
+            hapticStyleLabel, keepAwakeStatusLabel;
+    private Button islandOverlayBtn;
     private LinearLayout activeShortcutsBox;
     private LinearLayout appOverridesBox, contextOverridesBox;
     private TextView mediaTargetLabel;
     private Button toggleBtn, pauseBtn;
     private Button timeRangeButton;
+    // OriginOS background / task-kill section (v0.6.0)
+    private ColorSwitch originMaxCachedSwitch, originStandbySwitch;
+    private TextView originMaxCachedValue, originStandbyValue;
+    private boolean originBgBusy = false;
+    private int originBgGen = 0;
     private int currentTab = 0;
     private View navIndicator;
     private List<TextView> navLabels = new ArrayList<>();
@@ -223,6 +229,14 @@ public class MainActivity extends Activity {
             setChecked(!checked);
         }
 
+        /** Sync from the device's actual value without firing the
+         *  listener (which would re-run the shell command). */
+        void setCheckedSilent(boolean value) {
+            if (this.checked == value) return;
+            this.checked = value;
+            animateTo(value ? 1f : 0f);
+        }
+
         private void animateTo(float target) {
             if (anim != null) anim.cancel();
             anim = ValueAnimator.ofFloat(progress, target);
@@ -245,6 +259,23 @@ public class MainActivity extends Activity {
                 progress = checked ? 1f : 0f;
             }
             super.onDetachedFromWindow();
+        }
+
+        @Override
+        public void onInitializeAccessibilityNodeInfo(
+                android.view.accessibility.AccessibilityNodeInfo info) {
+            super.onInitializeAccessibilityNodeInfo(info);
+            info.setClassName(android.widget.Switch.class.getName());
+            info.setCheckable(true);
+            info.setChecked(checked);
+        }
+
+        @Override
+        public void onInitializeAccessibilityEvent(
+                android.view.accessibility.AccessibilityEvent event) {
+            super.onInitializeAccessibilityEvent(event);
+            event.setClassName(android.widget.Switch.class.getName());
+            event.setChecked(checked);
         }
 
         @Override
@@ -440,11 +471,15 @@ public class MainActivity extends Activity {
         row.addView(col, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         ColorSwitch sw = new ColorSwitch(this, prefs.getBoolean(key, def));
+        sw.setContentDescription(text);
         sw.setOnCheckedChangeListener((v, checked) -> {
             prefs.edit().putBoolean(key, checked).apply();
             WatchService.push(this);
             render();
         });
+        row.setMinimumHeight(dp(48));
+        row.setClickable(true);
+        row.setOnClickListener(v -> sw.toggle());
         row.addView(sw);
         return row;
     }
@@ -455,10 +490,11 @@ public class MainActivity extends Activity {
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(0, dp(4), 0, dp(4));
         TextView tv = label("", 14f, false);
-        int cur = prefs.getInt(key, def);
+        int cur = clampInt(prefs.getInt(key, def), min, max);
         tv.setText(text + "：" + cur + unit);
         box.addView(tv);
         SeekBar sb = new SeekBar(this);
+        sb.setContentDescription(text);
         sb.setMax(max - min);
         sb.setProgress(cur - min);
         sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
@@ -499,6 +535,7 @@ public class MainActivity extends Activity {
         pal = palette();
         lastNight = (getResources().getConfiguration().uiMode
                 & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+        applySystemBarColors();
 
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
@@ -525,6 +562,7 @@ public class MainActivity extends Activity {
         heroStatusChip.setPadding(dp(10), dp(4), dp(10), dp(4));
         bar.addView(heroStatusChip);
         osBadge = badge(OsProfile.label(OsProfile.current(this)) + " ▾");
+        osBadge.setContentDescription(I18n.t("OSプロファイルを切り替える"));
         osBadge.setOnClickListener(v -> pickOsProfile());
         bar.addView(osBadge);
         content.addView(bar);
@@ -557,7 +595,9 @@ public class MainActivity extends Activity {
         rootContent = content;
         setContentView(root);
         if (!prefs.getBoolean("setupDone", false)) {
-            handler.postDelayed(this::showSetupWizard, 600);
+            handler.postDelayed(() -> {
+                if (!isFinishing() && !isDestroyed()) showSetupWizard();
+            }, 600);
         }
         selectTab(clampInt(prefs.getInt("currentTab", 0), 0, pages.size() - 1), pages);
         if (Build.VERSION.SDK_INT >= 33) {
@@ -575,6 +615,37 @@ public class MainActivity extends Activity {
         boolean night = (newConfig.uiMode & Configuration.UI_MODE_NIGHT_MASK)
                 == Configuration.UI_MODE_NIGHT_YES;
         if (night != lastNight) recreate();
+    }
+
+    /** The stock Material theme paints the status bar black; match
+     *  it (and the nav bar) to the page background instead, with
+     *  icon brightness following light/dark. */
+    private void applySystemBarColors() {
+        try {
+            android.view.Window w = getWindow();
+            w.setStatusBarColor(pal.bg);
+            w.setNavigationBarColor(pal.bg);
+            int flags = w.getDecorView().getSystemUiVisibility();
+            if (lastNight) {
+                flags &= ~android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                flags &= ~android.view.View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            } else {
+                flags |= android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                flags |= android.view.View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            }
+            w.getDecorView().setSystemUiVisibility(flags);
+            if (Build.VERSION.SDK_INT >= 30) {
+                android.view.WindowInsetsController c =
+                        w.getInsetsController();
+                if (c != null) {
+                    int mask = android.view.WindowInsetsController
+                            .APPEARANCE_LIGHT_STATUS_BARS
+                            | android.view.WindowInsetsController
+                            .APPEARANCE_LIGHT_NAVIGATION_BARS;
+                    c.setSystemBarsAppearance(lastNight ? 0 : mask, mask);
+                }
+            }
+        } catch (Throwable ignored) {}
     }
 
     @Override protected void onResume() {
@@ -598,6 +669,7 @@ public class MainActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        removeBarOverlay();
         handler.removeCallbacksAndMessages(null);
         try {
             Shizuku.removeBinderReceivedListener(binderReceived);
@@ -727,6 +799,7 @@ public class MainActivity extends Activity {
                     }
                     if (idx != currentTab) selectTab(idx, pages);
                     else { navTarget = currentTab; startNavSpring(nav); }
+                    v.performClick();
                     return true;
                 }
                 case MotionEvent.ACTION_CANCEL:
@@ -806,6 +879,7 @@ public class MainActivity extends Activity {
     private void styleNavLabels(int selected) {
         for (int j = 0; j < navLabels.size(); j++) {
             TextView tv = navLabels.get(j);
+            tv.setSelected(j == selected);
             if (j == selected) {
                 tv.setTextColor(pal.primary);
                 tv.setTypeface(Typeface.DEFAULT_BOLD);
@@ -1113,6 +1187,7 @@ public class MainActivity extends Activity {
         top.addView(name, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         ColorSwitch sw = new ColorSwitch(this, Config.enabled(this, id));
+        sw.setContentDescription(triggerName);
         top.addView(sw);
         box.addView(top);
 
@@ -1125,7 +1200,9 @@ public class MainActivity extends Activity {
         pick.setTypeface(Typeface.DEFAULT_BOLD);
         pick.setTextColor(pal.onPrimaryContainer);
         pick.setBackground(roundBg(pal.primaryContainer, 14));
+        pick.setMinHeight(dp(44));
         pick.setText(actionButtonText(id));
+        pick.setContentDescription(triggerName + " — " + I18n.t("長押しで詳細設定を編集"));
         pick.setOnClickListener(v -> pickAction(id, pick));
         pick.setOnLongClickListener(v -> {
             String curAct = Config.action(this, id);
@@ -1160,6 +1237,7 @@ public class MainActivity extends Activity {
         test.setText(I18n.t("テスト"));
         test.setTextColor(pal.primary);
         test.setBackground(roundBg(Color.TRANSPARENT, 14, pal.outline));
+        test.setMinHeight(dp(44));
         test.setOnClickListener(v -> testTrigger(id));
         LinearLayout.LayoutParams testLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -1711,6 +1789,7 @@ public class MainActivity extends Activity {
                 + I18n.t("未対応端末や新機種のコード調査・バグ報告用。"), 12.5f, true));
         eventView = label("", 12f, true);
         eventView.setTypeface(Typeface.MONOSPACE);
+        eventView.setTextIsSelectable(true);
         evCard.addView(eventView);
         evCard.addView(outlinedButton(I18n.t("イベントをコピー"), () -> {
             ClipboardManager cm = getSystemService(ClipboardManager.class);
@@ -1727,6 +1806,7 @@ public class MainActivity extends Activity {
         card.addView(sectionHeader(I18n.t("診断ログ")));
         diagView = label("", 12f, true);
         diagView.setTypeface(Typeface.MONOSPACE);
+        diagView.setTextIsSelectable(true);
         card.addView(diagView);
         card.addView(tonalButton(I18n.t("更新"), this::refreshDiag));
         card.addView(outlinedButton(I18n.t("診断をコピー"), () -> {
@@ -1822,10 +1902,11 @@ public class MainActivity extends Activity {
                 I18n.t("画面消灯中も物理キーを有効化"),
                 I18n.t("OFFにするとスリープ中のアクションボタン・カメラボタン誤爆を防ぐ")));
 
-        smartCard.addView(label(
+        keepAwakeStatusLabel = label(
                 I18n.t("画面常時点灯：")
                         + (prefs.getBoolean("keepAwakeOn", false) ? "ON" : "OFF"),
-                13.5f, false));
+                13.5f, false);
+        smartCard.addView(keepAwakeStatusLabel);
         excludedAppsLabel = label("", 13.5f, false);
         updateExcludedAppsLabel();
         smartCard.addView(excludedAppsLabel);
@@ -1859,6 +1940,84 @@ public class MainActivity extends Activity {
                 + I18n.t("反映にはサービスの稼働が必要。")));
         page.addView(walletCard);
 
+        // Background / task-kill tweaks for OriginOS (v0.6.0).
+        // Command specs adapted from cameleonnbss/originos-toolkit
+        // (MIT License, Copyright (c) 2026 cameleonnbss); no code
+        // copied, commands re-implemented here. Fixed command
+        // strings only -- nothing user-supplied reaches the shell,
+        // and these prefs are deliberately kept out of the
+        // export/import JSON and the configure push, so importing
+        // settings can never trigger them (TM-002). Execution goes
+        // through the existing IKeyService.shell() route shared by
+        // Shizuku / root / wireless; when not connected nothing runs.
+        LinearLayout originBgCard = card();
+        LinearLayout originBgHead = new LinearLayout(this);
+        originBgHead.setOrientation(LinearLayout.HORIZONTAL);
+        originBgHead.setGravity(Gravity.CENTER_VERTICAL);
+        originBgHead.addView(sectionHeader(
+                I18n.t("バックグラウンド／タスクキル（OriginOS）")));
+        originBgHead.addView(badge(I18n.t("OriginOS専用")));
+        originBgCard.addView(originBgHead);
+        originBgCard.addView(label(
+                I18n.t("OriginOS専用の節だよ（cameleonnbss/originos-toolkit由来）。")
+                + I18n.t("他OSでもコマンド自体は送れるけど、効果はOriginOS前提で未検証。")
+                + I18n.t("実行にはサービスの稼働（Shizuku / root / ワイヤレス接続）が必要で、")
+                + I18n.t("未接続時は実行しない。"),
+                12.5f, true));
+        originMaxCachedSwitch = new ColorSwitch(this,
+                prefs.getBoolean("originMaxCached64", false));
+        originBgCard.addView(originSwitchRow(originMaxCachedSwitch,
+                I18n.t("キャッシュプロセス上限を64にする"),
+                I18n.t("OriginOSのメモリキラー対策（max_cached_processes=64）。")
+                + I18n.t("反映には再起動が必要。OFFで設定を削除して既定に戻す。")));
+        originMaxCachedValue = label("", 12.5f, true);
+        originBgCard.addView(originMaxCachedValue);
+        originMaxCachedSwitch.setOnCheckedChangeListener((v, checked) ->
+                applyOriginToggle(originMaxCachedSwitch, "originMaxCached64",
+                        checked,
+                        "device_config put activity_manager max_cached_processes 64",
+                        "device_config delete activity_manager max_cached_processes",
+                        I18n.t("上限を64にしたよ。再起動で反映される"),
+                        I18n.t("設定を削除して既定に戻したよ。再起動で反映される")));
+        originStandbySwitch = new ColorSwitch(this,
+                prefs.getBoolean("originAppStandby", false));
+        originBgCard.addView(originSwitchRow(originStandbySwitch,
+                I18n.t("アプリスタンバイを有効化"),
+                I18n.t("app_standby_enabled=1 にする。OFFで0に戻す。")));
+        originStandbyValue = label("", 12.5f, true);
+        originBgCard.addView(originStandbyValue);
+        originStandbySwitch.setOnCheckedChangeListener((v, checked) ->
+                applyOriginToggle(originStandbySwitch, "originAppStandby",
+                        checked,
+                        "settings put global app_standby_enabled 1",
+                        "settings put global app_standby_enabled 0",
+                        I18n.t("アプリスタンバイを有効化したよ"),
+                        I18n.t("アプリスタンバイを無効化したよ")));
+        originBgCard.addView(outlinedButton(I18n.t("現在値を更新"),
+                this::refreshOriginBgValues));
+        originBgCard.addView(tonalButton(
+                I18n.t("バックグラウンドアプリをすべて終了（am kill-all）"),
+                () -> confirmOriginOneShot(
+                        I18n.t("バックグラウンドアプリをすべて終了"),
+                        I18n.t("バックグラウンドのアプリをすべて終了するよ（am kill-all）。")
+                        + I18n.t("未保存のデータが失われたり、音楽再生・通知・")
+                        + I18n.t("ColorKeys自体のサービスが止まったりする可能性がある。")
+                        + I18n.t("元に戻せない一回限りの操作だよ。"),
+                        "am kill-all",
+                        I18n.t("バックグラウンドアプリを終了したよ"))));
+        originBgCard.addView(tonalButton(
+                I18n.t("Dozeへ強制移行（実験的）"),
+                () -> confirmOriginOneShot(
+                        I18n.t("Dozeへ強制移行（実験的）"),
+                        I18n.t("端末を強制的にDoze（省電力アイドル）へ入れる")
+                        + I18n.t("実験的な操作だよ（dumpsys deviceidle force-idle）。")
+                        + I18n.t("通知や同期が遅れる可能性がある。")
+                        + I18n.t("画面点灯や充電で解除される場合があるけど、保証はないよ。"),
+                        "dumpsys deviceidle force-idle",
+                        I18n.t("Dozeへ強制移行したよ"))));
+        page.addView(originBgCard);
+        refreshOriginBgValues();
+
         // Nav-bar detection band + CTS fullscreen rule (v0.5.0)
         LinearLayout navCard = card();
         navCard.addView(sectionHeader(I18n.t("ナビバー検知位置")));
@@ -1890,17 +2049,18 @@ public class MainActivity extends Activity {
         card.addView(switchRow("islandFeedback", true,
                 I18n.t("発動時に島表示"),
                 I18n.t("画面上部に小さな島型ポップアップを約1秒表示（オーバーレイ許可が必要）")));
-        if (!Settings.canDrawOverlays(this)) {
-            card.addView(tonalButton(I18n.t("島表示のオーバーレイを許可"), () -> {
-                try {
-                    startActivity(new Intent(
-                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                            Uri.parse("package:" + getPackageName())));
-                } catch (Exception e) {
-                    toast(I18n.t("設定を開けなかった"));
-                }
-            }));
-        }
+        islandOverlayBtn = tonalButton(I18n.t("島表示のオーバーレイを許可"), () -> {
+            try {
+                startActivity(new Intent(
+                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:" + getPackageName())));
+            } catch (Exception e) {
+                toast(I18n.t("設定を開けなかった"));
+            }
+        });
+        islandOverlayBtn.setVisibility(
+                Settings.canDrawOverlays(this) ? View.GONE : View.VISIBLE);
+        card.addView(islandOverlayBtn);
 
         hapticStyleLabel = label("", 13.5f, false);
         updateHapticStyleLabel();
@@ -1909,6 +2069,11 @@ public class MainActivity extends Activity {
 
         card.addView(sliderRow("vibrateMs", 28, 10, 150, I18n.t("振動の長さ"), "ms"));
         card.addView(sliderRow("navHoldMs", 350, 200, 800, I18n.t("ナビバー長押し判定"), "ms"));
+        card.addView(sliderRow("navHoldRampDelayMs", 180, 0, 500,
+                I18n.t("ナビバー長押しの振動開始までの猶予"), "ms"));
+        card.addView(label(
+                I18n.t("短いタッチやダブルタップの1回目では振動せず、猶予後に強くなる"),
+                12f, true));
         card.addView(sliderRow("longMs", 500, 300, 1000, I18n.t("ボタン長押し判定"), "ms"));
         card.addView(sliderRow("doubleMs", 350, 200, 600, I18n.t("2回押しの間隔"), "ms"));
         card.addView(sliderRow("navDoubleMs", 350, 200, 800,
@@ -2036,7 +2201,8 @@ public class MainActivity extends Activity {
                 + "libadb-android / spake2-android（Muntashir Akon）— Apache License 2.0\n"
                 + "Bouncy Castle — MIT-style License\n"
                 + I18n.t("かこって検索の呼び出し方式は MiCTS（parallelcc、GPL-3.0）の公開情報を参照\n")
-                + I18n.t("Snap Keyのログ検知は SnapKey Mapper（Damien-llado、MIT）の公開情報を参照"),
+                + I18n.t("Snap Keyのログ検知は SnapKey Mapper（Damien-llado、MIT）の公開情報を参照\n")
+                + I18n.t("originos-toolkit（cameleonnbss）— MIT License（バックグラウンド／タスクキル節のコマンド仕様を参照、コードは含まない）"),
                 12.5f, true));
         page.addView(credits);
 
@@ -2053,6 +2219,171 @@ public class MainActivity extends Activity {
         page.addView(support);
     }
 
+    // ---- OriginOS background / task-kill section helpers ----
+
+    private LinearLayout originSwitchRow(ColorSwitch sw, String text,
+                                         String subText) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(8), 0, dp(8));
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextSize(15f);
+        tv.setTextColor(pal.text);
+        col.addView(tv);
+        TextView sub = new TextView(this);
+        sub.setText(subText);
+        sub.setTextSize(12f);
+        sub.setTextColor(pal.textSub);
+        sub.setPadding(0, dp(2), 0, 0);
+        col.addView(sub);
+        row.addView(col, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        sw.setContentDescription(text);
+        row.setMinimumHeight(dp(48));
+        row.setClickable(true);
+        row.setOnClickListener(v -> sw.toggle());
+        row.addView(sw);
+        return row;
+    }
+
+    /** Read the two toggle values back from the device and show
+     *  them; also syncs the switches (silently) to reality. */
+    private void refreshOriginBgValues() {
+        if (originMaxCachedValue == null || originStandbyValue == null) return;
+        IKeyService svc = WatchService.service;
+        if (svc == null) {
+            String un = I18n.t("現在値：未接続（開始して接続すると読める）");
+            originMaxCachedValue.setText(un);
+            originStandbyValue.setText(un);
+            return;
+        }
+        final int gen = ++originBgGen;
+        new Thread(() -> {
+            String max, standby;
+            try {
+                max = svc.shell("device_config get activity_manager"
+                        + " max_cached_processes");
+                standby = svc.shell("settings get global app_standby_enabled");
+            } catch (Exception e) {
+                max = standby = "error: " + e;
+            }
+            final String fMax = max == null ? "" : max.trim();
+            final String fStandby = standby == null ? "" : standby.trim();
+            handler.post(() -> {
+                if (gen != originBgGen || isFinishing() || isDestroyed()
+                        || originMaxCachedValue == null) return;
+                originMaxCachedValue.setText(I18n.t("現在値：")
+                        + originValueText(fMax));
+                originStandbyValue.setText(I18n.t("現在値：")
+                        + originValueText(fStandby));
+                // Reflect the device, not just our pref: the value
+                // may have been set outside ColorKeys.
+                if (!fMax.startsWith("error")) {
+                    boolean on = "64".equals(fMax);
+                    if (originMaxCachedSwitch != null) {
+                        originMaxCachedSwitch.setCheckedSilent(on);
+                    }
+                    prefs.edit().putBoolean("originMaxCached64", on).apply();
+                }
+                if (!fStandby.startsWith("error")) {
+                    boolean on = "1".equals(fStandby);
+                    if (originStandbySwitch != null) {
+                        originStandbySwitch.setCheckedSilent(on);
+                    }
+                    prefs.edit().putBoolean("originAppStandby", on).apply();
+                }
+            });
+        }).start();
+    }
+
+    private String originValueText(String v) {
+        if (v == null || v.isEmpty() || "null".equals(v)) {
+            return I18n.t("未設定（既定）");
+        }
+        if (v.startsWith("error")) return I18n.t("取得失敗");
+        return v;
+    }
+
+    private void applyOriginToggle(ColorSwitch sw, String prefKey,
+                                   boolean checked, String onCmd,
+                                   String offCmd, String onMsg,
+                                   String offMsg) {
+        IKeyService svc = WatchService.service;
+        if (svc == null || originBgBusy) {
+            sw.setCheckedSilent(!checked);
+            toast(svc == null
+                    ? I18n.t("未接続だよ。先に開始して接続してね（実行していない）")
+                    : I18n.t("実行中だよ。少し待ってね"));
+            return;
+        }
+        originBgBusy = true;
+        final String cmd = checked ? onCmd : offCmd;
+        new Thread(() -> {
+            String out;
+            try {
+                out = svc.shell(cmd);
+            } catch (Exception e) {
+                out = "error: " + e;
+            }
+            final String fOut = out == null ? "" : out.trim();
+            handler.post(() -> {
+                originBgBusy = false;
+                if (isFinishing() || isDestroyed()) return;
+                if (fOut.startsWith("error")) {
+                    sw.setCheckedSilent(!checked);
+                    toast(I18n.t("実行に失敗した: ") + fOut);
+                } else {
+                    prefs.edit().putBoolean(prefKey, checked).apply();
+                    toast(checked ? onMsg : offMsg);
+                }
+                refreshOriginBgValues();
+            });
+        }).start();
+    }
+
+    private void confirmOriginOneShot(String title, String warning,
+                                      String cmd, String okMsg) {
+        if (WatchService.service == null) {
+            toast(I18n.t("未接続だよ。先に開始して接続してね（実行していない）"));
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setMessage(warning)
+                .setPositiveButton(I18n.t("実行する"), (d, which) -> {
+                    IKeyService svc = WatchService.service;
+                    if (svc == null || originBgBusy) {
+                        toast(svc == null
+                                ? I18n.t("未接続だよ。先に開始して接続してね（実行していない）")
+                                : I18n.t("実行中だよ。少し待ってね"));
+                        return;
+                    }
+                    originBgBusy = true;
+                    new Thread(() -> {
+                        String out;
+                        try {
+                            out = svc.shell(cmd);
+                        } catch (Exception e) {
+                            out = "error: " + e;
+                        }
+                        final String fOut = out == null ? "" : out.trim();
+                        handler.post(() -> {
+                            originBgBusy = false;
+                            if (isFinishing() || isDestroyed()) return;
+                            toast(fOut.startsWith("error")
+                                    ? I18n.t("実行に失敗した: ") + fOut
+                                    : okMsg);
+                        });
+                    }).start();
+                })
+                .setNegativeButton(I18n.t("キャンセル"), null)
+                .show();
+    }
+
     private void openLink(String url) {
         try {
             startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
@@ -2065,13 +2396,18 @@ public class MainActivity extends Activity {
     private interface OverridePicked { void onPicked(String actionOrNull); }
 
     private void pickTriggerDialog(String title, TriggerPicked cb) {
-        String[] labels = new String[Config.TRIGGERS.length];
-        for (int i = 0; i < Config.TRIGGERS.length; i++) {
-            labels[i] = I18n.t(Config.TRIGGERS[i][1]);
+        String os = OsProfile.current(this);
+        List<String> ids = new ArrayList<>();
+        List<String> labels = new ArrayList<>();
+        for (String[] t : Config.TRIGGERS) {
+            if (!OsProfile.triggerVisible(os, t[0], t[2])) continue;
+            ids.add(t[0]);
+            labels.add(I18n.t(t[1]));
         }
         new AlertDialog.Builder(this)
                 .setTitle(title)
-                .setItems(labels, (d, which) -> cb.onPicked(Config.TRIGGERS[which][0]))
+                .setItems(labels.toArray(new String[0]),
+                        (d, which) -> cb.onPicked(ids.get(which)))
                 .setNegativeButton(I18n.t("キャンセル"), null)
                 .show();
     }
@@ -2453,12 +2789,21 @@ public class MainActivity extends Activity {
 
     // ---- settings export / import / reset ----
 
-    private static final String[] RUNTIME_KEYS =
-            {"currentTab", "desiredRunning", "manualStop"};
+    private static final String[] RUNTIME_KEYS = {
+            "currentTab", "desiredRunning", "manualStop",
+            // Keep wireless-ADB pairing credentials device-local so they
+            // are never exported to clipboard JSON or wiped on reset.
+            "adbPrivateKey", "adbCertificate", "adbPaired",
+            "setupDone",
+    };
 
     private boolean isRuntimeKey(String key) {
         for (String k : RUNTIME_KEYS) if (k.equals(key)) return true;
         return false;
+    }
+
+    private static boolean isExportExcludedKey(String key) {
+        return "keepAwakeOn".equals(key) || "keepAwakeOrigTimeout".equals(key);
     }
 
     private void exportSettings() {
@@ -2468,7 +2813,10 @@ public class MainActivity extends Activity {
             root.put("version", 2);
             JSONObject values = new JSONObject();
             for (java.util.Map.Entry<String, ?> e : prefs.getAll().entrySet()) {
-                if (!isRuntimeKey(e.getKey())) values.put(e.getKey(), e.getValue());
+                String k = e.getKey();
+                if (!isRuntimeKey(k) && !isExportExcludedKey(k)) {
+                    values.put(k, e.getValue());
+                }
             }
             root.put("prefs", values);
             ClipboardManager cm = getSystemService(ClipboardManager.class);
@@ -2664,6 +3012,7 @@ public class MainActivity extends Activity {
                     // by the toggle is re-enabled on the next sync.
                     ed.putBoolean("disableCnWallet", false);
                     ed.apply();
+                    synchronized (appCacheLock) { appCache = null; }
                     WatchService.push(this);
                     toast(I18n.t("初期状態に戻した"));
                     recreate();
@@ -2757,7 +3106,15 @@ public class MainActivity extends Activity {
                     int p;
                     try { p = Integer.parseInt(port.getText().toString().trim()); }
                     catch (Exception e) { toast(I18n.t("ポートを入れてね")); return; }
+                    if (p < 1 || p > 65535) {
+                        toast(I18n.t("ポート番号が不正だよ（1〜65535）"));
+                        return;
+                    }
                     String cd = code.getText().toString().trim();
+                    if (!cd.matches("[0-9]{6}")) {
+                        toast(I18n.t("6桁のペアリングコードを入れてね"));
+                        return;
+                    }
                     toast(I18n.t("ペアリング中…"));
                     new Thread(() -> {
                         try {
@@ -2819,6 +3176,7 @@ public class MainActivity extends Activity {
                         prefs.edit().putBoolean("setupDone", true).apply())
                 .create();
         dialog.show();
+        stylePickerDialog(dialog);
     }
 
     /**
@@ -2890,15 +3248,21 @@ public class MainActivity extends Activity {
             sb.setMax(ranges[i][1] - ranges[i][0]);
             sb.setProgress(vals[i] - ranges[i][0]);
             sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                private boolean tracking;
                 @Override public void onProgressChanged(SeekBar s, int p,
                                                         boolean fromUser) {
                     vals[idx] = ranges[idx][0] + p;
                     tv.setText(names[idx] + "：" + vals[idx] + "%");
                     preview.invalidate();
                     updateBarOverlay(vals);
+                    if (fromUser && !tracking) {
+                        prefs.edit().putInt(keys[idx], vals[idx]).apply();
+                        WatchService.push(MainActivity.this);
+                    }
                 }
-                @Override public void onStartTrackingTouch(SeekBar s) {}
+                @Override public void onStartTrackingTouch(SeekBar s) { tracking = true; }
                 @Override public void onStopTrackingTouch(SeekBar s) {
+                    tracking = false;
                     prefs.edit().putInt(keys[idx], vals[idx]).apply();
                     WatchService.push(MainActivity.this);
                 }
@@ -2933,6 +3297,7 @@ public class MainActivity extends Activity {
                 .setOnDismissListener(d -> removeBarOverlay())
                 .create();
         dialog.show();
+        stylePickerDialog(dialog);
     }
 
     private View barOverlay;
@@ -2941,13 +3306,17 @@ public class MainActivity extends Activity {
     private void toggleBarOverlay(int[] vals) {
         if (barOverlay != null) { removeBarOverlay(); return; }
         barOverlayVals = vals.clone();
+        final int screenH = getResources().getDisplayMetrics().heightPixels;
+        // Match KeyService.TouchState.isPointOnGestureBar portrait math:
+        // depthP = min(0.30, 0.04 * scale).
+        final int overlayH = Math.max(dp(64), Math.round(screenH * 0.30f));
         View v = new View(this) {
             @Override protected void onDraw(Canvas canvas) {
                 super.onDraw(canvas);
                 int w = getWidth(), h = getHeight();
                 Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-                float barH = h;
-                float depth = barH * (barOverlayVals[0] / 100f);
+                float depth = Math.min(h, Math.min(screenH * 0.30f,
+                        screenH * 0.04f * (barOverlayVals[0] / 100f)));
                 float halfW = (barOverlayVals[1] / 200f) * w;
                 float centre = w * (0.50f + barOverlayVals[2] / 100f);
                 paint.setStyle(Paint.Style.FILL);
@@ -2966,7 +3335,7 @@ public class MainActivity extends Activity {
         if (wm == null) return;
         android.view.WindowManager.LayoutParams lp =
                 new android.view.WindowManager.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, dp(64),
+                        ViewGroup.LayoutParams.MATCH_PARENT, overlayH,
                         android.view.WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                         android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                                 | android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
@@ -3091,20 +3460,35 @@ public class MainActivity extends Activity {
                         running ? alpha(pal.ok, 34) : pal.cardAlt, 24));
             }
         }
-        String shizuku;
-        if (shizukuUp()) {
+        String mode = Config.connectionMode(this);
+        String connLine;
+        if ("root".equals(mode)) {
+            connLine = I18n.t("接続方式：root（libsu）");
+        } else if ("wireless".equals(mode)) {
+            connLine = WirelessAdb.isPaired(this)
+                    ? I18n.t("接続方式：ワイヤレス（ペアリング済み）")
+                    : I18n.t("接続方式：ワイヤレス（未ペアリング）");
+        } else if (shizukuUp()) {
             String extra = "";
             try {
                 extra = "（v" + Shizuku.getVersion() + " uid=" + Shizuku.getUid() + "）";
             } catch (Throwable ignored) {}
-            shizuku = I18n.t("Shizuku: 検知済み") + extra;
+            connLine = I18n.t("Shizuku: 検知済み") + extra;
         } else {
-            shizuku = I18n.t("Shizuku: 未検知");
+            connLine = I18n.t("Shizuku: 未検知");
         }
         String last = (WatchService.lastTrigger == null || WatchService.lastTrigger.isEmpty())
                 ? "" : I18n.t("\n最後のトリガー: ") + WatchService.lastTrigger;
-        heroSub.setText(I18n.t(WatchService.message) + "\n" + shizuku + last);
+        heroSub.setText(I18n.t(WatchService.message) + "\n" + connLine + last);
         toggleBtn.setText(running ? I18n.t("停止") : I18n.t("開始"));
+        if (keepAwakeStatusLabel != null) {
+            keepAwakeStatusLabel.setText(I18n.t("画面常時点灯：")
+                    + (prefs.getBoolean("keepAwakeOn", false) ? "ON" : "OFF"));
+        }
+        if (islandOverlayBtn != null) {
+            islandOverlayBtn.setVisibility(
+                    Settings.canDrawOverlays(this) ? View.GONE : View.VISIBLE);
+        }
         if (learnedCodesLabel != null) {
             learnedCodesLabel.setText(I18n.t("現在のキーコード：アクション=")
                     + prefs.getInt("codeSnap", 735)

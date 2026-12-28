@@ -272,7 +272,7 @@ public class KeyService extends IKeyService.Stub {
     // keeps a failed resolution from re-running on every configure
     private volatile String cameraLauncherTriedPkg = null;
     private volatile String lastCameraRoute = "-";
-    private volatile boolean cameraResolving = false;
+    private final AtomicBoolean cameraResolving = new AtomicBoolean(false);
     private volatile boolean directStartBroken = false;
     private volatile Object atmService = null;
     private volatile Method startAsUser = null;
@@ -341,7 +341,15 @@ public class KeyService extends IKeyService.Stub {
             navBandWidthPct = clamp(o.optInt("navBandWidthPct", navBandWidthPct), 20, 100);
             navBandOffsetPct = clamp(o.optInt("navBandOffsetPct", navBandOffsetPct), -30, 30);
             ctsNavBarOnly = o.optBoolean("ctsNavBarOnly", ctsNavBarOnly);
-            osProfile = o.optString("osProfile", osProfile);
+            if (o.has("osProfile")) {
+                String candOs = o.optString("osProfile", osProfile);
+                for (String validOs : OsProfile.IDS) {
+                    if (validOs.equals(candOs)) {
+                        osProfile = candOs;
+                        break;
+                    }
+                }
+            }
             if (o.has("excludedPkgs")) {
                 JSONArray arr = o.getJSONArray("excludedPkgs");
                 Set<String> set = new HashSet<>();
@@ -408,7 +416,8 @@ public class KeyService extends IKeyService.Stub {
 
     @Override public String status() {
         StringBuilder sb = new StringBuilder();
-        sb.append("shell uid=").append(android.os.Process.myUid()).append('\n');
+        sb.append("shell uid=").append(android.os.Process.myUid())
+          .append(" os=").append(osProfile).append('\n');
         sb.append("display: rot=").append(displayRotation)
           .append(" screenOn=").append(screenInteractive)
           .append(" charging=").append(charging)
@@ -650,6 +659,13 @@ public class KeyService extends IKeyService.Stub {
 
     @Override public void destroy() {
         alive = false;
+        synchronized (this) {
+            if (callback != null && callbackDeath != null) {
+                try { callback.asBinder().unlinkToDeath(callbackDeath, 0); } catch (Exception ignored) {}
+            }
+            callback = null;
+            callbackDeath = null;
+        }
         synchronized (grabLock) { releaseCameraGrabLocked(); }
         stopForwarder();
         restorePowerDoubleGesture();
@@ -969,9 +985,12 @@ public class KeyService extends IKeyService.Stub {
         Set<Integer> kc = deviceKeyCodes.get(path);
         String keys = "";
         if (kc != null && !kc.isEmpty()) {
-            java.util.List<Integer> sorted = new java.util.ArrayList<>(kc);
-            Collections.sort(sorted);
-            keys = " keys=" + sorted;
+            java.util.List<Integer> sorted;
+            synchronized (kc) { sorted = new java.util.ArrayList<>(kc); }
+            if (!sorted.isEmpty()) {
+                Collections.sort(sorted);
+                keys = " keys=" + sorted;
+            }
         }
         deviceLines.put(path, base + keys);
         updateDevicesInfo();
@@ -1024,6 +1043,28 @@ public class KeyService extends IKeyService.Stub {
         // width, scaled by navBandDepthScale), width navBandWidthPct
         // of the bar centred at 50% + navBandOffsetPct. Defaults
         // (100 / 60 / 0) are exactly the old fixed band.
+        //
+        // Raw evdev coordinates stay in the panel's natural
+        // (portrait) frame: x across the short edge, y along the
+        // long edge, whatever the display rotation is. The logical
+        // bottom edge (nav bar) in that frame is:
+        //   ROTATION_0   -> y = maxY
+        //   ROTATION_90  -> x = 0     (device turned CCW, top on
+        //                              the left; logical bottom is
+        //                              the panel's left long edge)
+        //   ROTATION_180 -> y = 0
+        //   ROTATION_270 -> x = maxX  (device turned CW, top on
+        //                              the right; logical bottom is
+        //                              the panel's right long edge)
+        // This matches AOSP CoordinateTransforms
+        // .transformPhysicalToLogicalCoordinates: ROTATION_90 maps
+        // physical (x,y) to logical (y, width-x), so logical y is
+        // maximal at x=0. The 90/270 edges were swapped here until
+        // 2026-12-27, which put the landscape band on the status-bar
+        // edge and made the nav bar never react in landscape.
+        // u = position along the bar in logical left-to-right
+        // order, so the offset setting means the same side in
+        // every rotation (it flips in raw terms for 180/270).
         private boolean isPointOnGestureBar(int x, int y, int rot) {
             float scale = navBandDepthScale / 100f;
             float halfW = navBandWidthPct / 200f;
@@ -1032,23 +1073,33 @@ public class KeyService extends IKeyService.Stub {
             float hi = Math.min(1f, centre + halfW);
             float depthP = Math.min(0.30f, 0.04f * scale);
             float depthL = Math.min(0.30f, 0.09f * scale);
+            float u;          // along the bar, logical left -> right
+            float fromBottom; // distance from logical bottom edge
+            float depth;
             switch (rot) {
                 case Surface.ROTATION_90:
-                    // Landscape (top on left): physical bottom edge is raw maxX
-                    return x >= maxX * (1f - depthL)
-                            && y >= maxY * lo && y <= maxY * hi;
+                    u = (float) y / maxY;
+                    fromBottom = (float) x / maxX;
+                    depth = depthL;
+                    break;
                 case Surface.ROTATION_270:
-                    // Landscape (top on right): physical bottom edge is raw x=0
-                    return x <= maxX * depthL
-                            && y >= maxY * lo && y <= maxY * hi;
+                    u = 1f - (float) y / maxY;
+                    fromBottom = (float) (maxX - x) / maxX;
+                    depth = depthL;
+                    break;
                 case Surface.ROTATION_180:
-                    return y <= maxY * depthP
-                            && x >= maxX * lo && x <= maxX * hi;
+                    u = 1f - (float) x / maxX;
+                    fromBottom = (float) y / maxY;
+                    depth = depthP;
+                    break;
                 case Surface.ROTATION_0:
                 default:
-                    return y >= maxY * (1f - depthP)
-                            && x >= maxX * lo && x <= maxX * hi;
+                    u = (float) x / maxX;
+                    fromBottom = (float) (maxY - y) / maxY;
+                    depth = depthP;
+                    break;
             }
+            return fromBottom <= depth && u >= lo && u <= hi;
         }
 
         private void stopRampLocked() {
@@ -1072,6 +1123,7 @@ public class KeyService extends IKeyService.Stub {
                             return;
                         }
                         if (fingerCount() == 1) {
+                            stopRampLocked();
                             downAt = SystemClock.elapsedRealtime();
                             startX = -1; startY = -1;
                             fired = false; cancelled = false; onBar = false;
@@ -1128,6 +1180,7 @@ public class KeyService extends IKeyService.Stub {
             if (!screenInteractive || fingerCount() != 1) {
                 cancelled = true;
                 pendingFire = false; pendingDown = 0;
+                stopRampLocked();
                 return;
             }
             int s = -1;
@@ -1138,10 +1191,16 @@ public class KeyService extends IKeyService.Stub {
             if (startX < 0) {
                 startX = x; startY = y;
                 onBar = isPointOnGestureBar(x, y, rot);
-                // Viewer line only near the nav edge (every touch on
-                // the screen would flood it); helps band adjustment.
-                boolean nearEdge = rot == Surface.ROTATION_90 ? x >= maxX * 0.85f
-                        : rot == Surface.ROTATION_270 ? x <= maxX * 0.15f
+                // Viewer line only near an edge (every touch on the
+                // screen would flood it); helps band adjustment. In
+                // landscape log BOTH long edges: if the reported
+                // rotation is stale, the real nav-bar touch shows up
+                // on the "wrong" edge with its rot= value, which
+                // separates a rotation-sync problem from a band
+                // problem in the diagnostics.
+                boolean nearEdge = (rot == Surface.ROTATION_90
+                                || rot == Surface.ROTATION_270)
+                        ? (x <= maxX * 0.15f || x >= maxX * 0.85f)
                         : rot == Surface.ROTATION_180 ? y <= maxY * 0.15f
                         : y >= maxY * 0.85f;
                 if (nearEdge) {
@@ -1351,7 +1410,8 @@ public class KeyService extends IKeyService.Stub {
 
     private String sortedKeys(Set<Integer> kc) {
         if (kc == null) return "[]";
-        java.util.List<Integer> sorted = new java.util.ArrayList<>(kc);
+        java.util.List<Integer> sorted;
+        synchronized (kc) { sorted = new java.util.ArrayList<>(kc); }
         Collections.sort(sorted);
         return sorted.toString();
     }
@@ -1520,7 +1580,8 @@ public class KeyService extends IKeyService.Stub {
         int vid = sysHex("/sys/class/input/" + node + "/device/id/vendor");
         int pid = sysHex("/sys/class/input/" + node + "/device/id/product");
         StringBuilder keyList = new StringBuilder();
-        Set<Integer> forward = new java.util.TreeSet<>(keys);
+        Set<Integer> forward;
+        synchronized (keys) { forward = new java.util.TreeSet<>(keys); }
         forward.add(KEY_POWER);
         forward.add(KEY_VOLUMEUP);
         forward.add(KEY_VOLUMEDOWN);
@@ -1921,7 +1982,14 @@ public class KeyService extends IKeyService.Stub {
         timer.schedule(() -> {
             synchronized (st) {
                 if (cameraHoldToken != token || cameraHoldPressAt != pressAt) return;
-                if (!cameraHoldActive()) return; // released; UP path resolves
+                if (!cameraHoldActive()) {
+                    cameraHoldPressAt = 0;
+                    if (st.rampActive) {
+                        st.rampActive = false;
+                        emitHoldRamp("camera_long", false, 0);
+                    }
+                    return; // released; UP path resolves
+                }
                 if (st.longFired || st.chordConsumed) return;
                 if (!assigned("camera_long")) return;
                 st.longFired = true;
@@ -2162,6 +2230,7 @@ public class KeyService extends IKeyService.Stub {
             }
             if (chord != null) {
                 KeyState other = stateFor(chordPartner);
+                String otherPrefix = prefixFor(chordPartner);
                 synchronized (st) {
                     st.chordConsumed = true;
                     st.downAt = now;
@@ -2177,7 +2246,12 @@ public class KeyService extends IKeyService.Stub {
                     other.singlePending = false;
                     other.secondPress = false;
                     other.thirdPress = false;
+                    other.deferredKind = null;
                     other.token++;
+                    if (other.rampActive) {
+                        other.rampActive = false;
+                        emitHoldRamp(otherPrefix != null ? otherPrefix + "_long" : "chord", false, 0);
+                    }
                 }
                 synchronized (st) {
                     st.deferredKind = null;
@@ -2440,6 +2514,10 @@ public class KeyService extends IKeyService.Stub {
             st.deferredKind = null;
             cameraHoldPressAt = 0;
             cameraHoldToken++;
+            if (st.rampActive) {
+                st.rampActive = false;
+                emitHoldRamp("camera_long", false, 0);
+            }
             st.token++;
             st.secondPress = false;
             if (st.downAt != 0) {
@@ -2818,12 +2896,20 @@ public class KeyService extends IKeyService.Stub {
     private Boolean navBarVisible() {
         try {
             String out = shell("dumpsys window windows"
-                    + " | grep -A 40 -i 'NavigationBar' | head -n 80");
+                    + " | grep -A 40 -i 'NavigationBar' | head -n 240");
             if (out == null || out.isEmpty()
                     || out.toLowerCase(Locale.US).contains("error")) {
                 return null;
             }
+            // Scan EVERY NavigationBar window, not just the first:
+            // in landscape some builds keep a hidden portrait
+            // NavigationBar window listed before the visible one,
+            // and returning FALSE on that first hit suppressed CTS
+            // in landscape entirely (device report 2026-12-27).
+            // Any visible nav window wins; FALSE only when nav
+            // windows were seen and none of them is visible.
             boolean inNav = false;
+            boolean seenHidden = false;
             for (String line : out.split("\n")) {
                 String t = line.trim();
                 if (t.contains("NavigationBar")
@@ -2832,17 +2918,19 @@ public class KeyService extends IKeyService.Stub {
                     inNav = true;
                     continue;
                 }
+                if (t.startsWith("Window #")) { inNav = false; continue; }
                 if (!inNav) continue;
-                if (t.startsWith("Window #")) break; // next window
-                if (t.contains("isVisible=true")) return Boolean.TRUE;
-                if (t.contains("isVisible=false")) return Boolean.FALSE;
-                if (t.contains("mViewVisibility=0x0")) return Boolean.TRUE;
-                if (t.contains("mViewVisibility=0x4")
+                if (t.contains("isVisible=true")
+                        || t.contains("mViewVisibility=0x0")) {
+                    return Boolean.TRUE;
+                }
+                if (t.contains("isVisible=false")
+                        || t.contains("mViewVisibility=0x4")
                         || t.contains("mViewVisibility=0x8")) {
-                    return Boolean.FALSE;
+                    seenHidden = true;
                 }
             }
-            return null;
+            return seenHidden ? Boolean.FALSE : null;
         } catch (Exception e) {
             return null;
         }
@@ -2900,11 +2988,12 @@ public class KeyService extends IKeyService.Stub {
                                 && macroContains(triggerId, "cts")))) {
             Boolean visible = navBarVisible();
             if (visible == null) {
-                log("cts nav-bar visibility unknown; allowing (fallback)");
+                log("cts nav-bar visibility unknown; allowing (fallback,"
+                        + " rot=" + displayRotation + ")");
             } else if (!visible) {
                 log("trigger " + triggerId + " -> " + action
                         + " suppressed (nav bar hidden / fullscreen,"
-                        + " ctsNavBarOnly)");
+                        + " ctsNavBarOnly, rot=" + displayRotation + ")");
                 emitKeyEvent(triggerId + " -> " + action
                         + " suppressed (fullscreen)");
                 return;
@@ -3050,12 +3139,11 @@ public class KeyService extends IKeyService.Stub {
      *  once (and load the reflection used to start them), so a press
      *  does no lookup work. */
     private void prepareCameraLaunchAsync() {
-        if (cameraResolving) return;
         android.content.ComponentName cn = cameraComponent;
         if (cn != null && cn.getPackageName().equals(cameraLauncherTriedPkg)) {
             return; // still-image + launcher resolution already attempted
         }
-        cameraResolving = true;
+        if (!cameraResolving.compareAndSet(false, true)) return;
         Thread t = new Thread(() -> {
             try {
                 if (cameraComponent == null) {
@@ -3082,7 +3170,7 @@ public class KeyService extends IKeyService.Stub {
                     }
                 }
             } finally {
-                cameraResolving = false;
+                cameraResolving.set(false);
             }
         }, "ck-camera-resolve");
         t.setDaemon(true);

@@ -116,60 +116,69 @@ public final class ShellMain {
             }
         });
         String line;
-        while ((line = in.readLine()) != null) {
-            JSONObject req = new JSONObject(line);
-            String m = req.optString("m", "");
-            long id = req.optLong("id", -1);
-            Object result = null;
-            boolean hasResult = false;
-            switch (m) {
-                case "configure":
-                    service.configure(req.optString("json", "{}"));
-                    break;
-                case "status":
-                    result = service.status(); hasResult = true;
-                    break;
-                case "learn":
-                    service.learn(req.optString("target", ""));
-                    break;
-                case "triggerCts":
-                    result = service.triggerCts(); hasResult = true;
-                    break;
-                case "triggerGemini":
-                    result = service.triggerGemini(); hasResult = true;
-                    break;
-                case "shell":
-                    result = service.shell(req.optString("cmd", ""));
-                    hasResult = true;
-                    break;
-                case "setDisplayState":
-                    service.setDisplayState(req.optInt("rotation", 0),
-                            req.optBoolean("screenOn", true),
-                            req.optBoolean("pocketNear", false),
-                            req.optBoolean("charging", false),
-                            req.optBoolean("keyguardLocked", false),
-                            req.optBoolean("bluetoothConnected", false),
-                            req.optBoolean("wifiConnected", false));
-                    break;
-                case "log":
-                    service.log(req.optString("msg", ""));
-                    break;
-                case "mediaKey":
-                    result = service.mediaKey(req.optString("pkg", ""),
-                            req.optInt("keyCode", 0));
-                    hasResult = true;
-                    break;
-                case "destroy":
-                    service.destroy();
-                    return;
-                default:
-                    break;
+        try {
+            while ((line = in.readLine()) != null) {
+                JSONObject req;
+                try {
+                    req = new JSONObject(line);
+                } catch (Throwable ignored) {
+                    continue;
+                }
+                String m = req.optString("m", "");
+                long id = req.optLong("id", -1);
+                Object result = null;
+                boolean hasResult = false;
+                switch (m) {
+                    case "configure":
+                        service.configure(req.optString("json", "{}"));
+                        break;
+                    case "status":
+                        result = service.status(); hasResult = true;
+                        break;
+                    case "learn":
+                        service.learn(req.optString("target", ""));
+                        break;
+                    case "triggerCts":
+                        result = service.triggerCts(); hasResult = true;
+                        break;
+                    case "triggerGemini":
+                        result = service.triggerGemini(); hasResult = true;
+                        break;
+                    case "shell":
+                        result = service.shell(req.optString("cmd", ""));
+                        hasResult = true;
+                        break;
+                    case "setDisplayState":
+                        service.setDisplayState(req.optInt("rotation", 0),
+                                req.optBoolean("screenOn", true),
+                                req.optBoolean("pocketNear", false),
+                                req.optBoolean("charging", false),
+                                req.optBoolean("keyguardLocked", false),
+                                req.optBoolean("bluetoothConnected", false),
+                                req.optBoolean("wifiConnected", false));
+                        break;
+                    case "log":
+                        service.log(req.optString("msg", ""));
+                        break;
+                    case "mediaKey":
+                        result = service.mediaKey(req.optString("pkg", ""),
+                                req.optInt("keyCode", 0));
+                        hasResult = true;
+                        break;
+                    case "destroy":
+                        service.destroy();
+                        return;
+                    default:
+                        break;
+                }
+                if (id >= 0) {
+                    JSONObject reply = new JSONObject().put("id", id);
+                    if (hasResult) reply.put("result", result);
+                    send.accept(reply);
+                }
             }
-            if (id >= 0) {
-                JSONObject reply = new JSONObject().put("id", id);
-                if (hasResult) reply.put("result", result);
-                send.accept(reply);
-            }
+        } finally {
+            service.setCallback(null);
         }
     }
 }

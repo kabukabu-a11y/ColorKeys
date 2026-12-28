@@ -17,6 +17,16 @@ The UI is available in Japanese and English (Settings → Language).
 > fully work. Shizuku is required; allowing auto-start and exempting the
 > app from battery optimization in ColorOS settings is recommended.
 
+v0.6.1: landscape nav-bar fix (the detection band was on the
+status-bar edge in landscape, so the real nav bar never reacted;
+both landscape directions fixed), Circle to Search visibility check
+now scans every NavigationBar window, status/nav bar colors match
+the page background, nav-hold vibration delay (default 180 ms, no
+vibration on brief taps), and the manual build now bundles
+androidx.dynamicanimation and its transitive deps (the glass pill
+could die with NoClassDefFoundError). Includes everything from the
+unreleased v0.6.0 line below. Not yet verified on a real device.
+
 v0.6.0: multi-OS profiles (ColorOS / OriginOS / HyperOS, auto-detected
 at setup, switchable from the header badge; the CN wallet guard
 covers each ROM's wallet -- ColorOS com.finshell.wallet, OriginOS
@@ -32,7 +42,7 @@ below API 33). Trigger-fire feedback also gets an optional
 Dynamic-Island-style pill at the top of the screen (about a
 second, needs overlay permission). OriginOS/HyperOS autostart
 screens, the per-OS wallet candidates and the wireless mode are
-not yet verified on a real device.
+not yet verified on a real device. Settings also gains an OriginOS-only "Background / task kill" section (command specs from cameleonnbss/originos-toolkit, MIT; re-implemented, no code copied): cached-process limit 64 (`device_config`, needs reboot, OFF deletes it) and app-standby toggles with live current-value readout, plus confirm-dialog one-shots `am kill-all` and `dumpsys deviceidle force-idle` (experimental). They run through the existing Shizuku / root / wireless shell route and do nothing while disconnected; not yet verified on a real device.
 
 v0.5.1: power-menu reliability fix. Firing waits until the physical
 Power/Volume keys are released (up to 900 ms, then 100 ms settle)
@@ -331,6 +341,15 @@ ColorOS向けのShizukuアプリ。ナビバー長押し・2回押し、電源�
     `input keyevent --longpress 26` 等へフォールバックする。
     マクロ内・テスト実行（app側）も同じ経路。実機未検証。
 
+- v0.6.1:
+  - 横画面ナビバー修正：検知帯が横画面でステータスバー側の長辺に
+    あり、本物のナビバーが反応しなかった問題を修正（両方向）。
+  - かこって検索の表示判定：NavigationBarウィンドウを全走査。
+  - ステータスバー／ナビバー色をページ背景に追随。
+  - ナビバー長押しの振動猶予（既定180ms、短いタッチでは振動しない）。
+  - 手組みビルドにandroidx.dynamicanimationと推移依存を同梱。
+  - 未公開だったv0.6.0一式を含む。実機未確認。
+
 - v0.6.0:
   - マルチOS対応：ColorOS / OriginOS / HyperOS のOSプロファイル。
     初期セットアップでメーカー／ROMプロパティから自動判定し、
@@ -356,6 +375,20 @@ ColorOS向けのShizukuアプリ。ナビバー長押し・2回押し、電源�
     オーバーレイ許可がない場合は出ないだけ）。
   - バー位置調整の特別UI：検知帯をプレビューに重ねて表示しながら
     スライダー調整。オーバーレイ許可時は実画面の下端にも重ねられる。
+  - 設定に「バックグラウンド／タスクキル（OriginOS）」節を追加
+    （OriginOS専用表示。コマンド仕様は cameleonnbss/originos-toolkit、
+    MIT License 由来で、コードはコピーせず再実装）。キャッシュ
+    プロセス上限64（`device_config put activity_manager
+    max_cached_processes 64`、要再起動、OFFでdeleteして既定へ）と
+    アプリスタンバイ有効化（`settings put global
+    app_standby_enabled 1`、OFFで0）のトグル（既定OFF、現在値を
+    shellで読んで表示・実値へ同期）、確認ダイアログ付き一回限り
+    ボタン `am kill-all`（不可逆・警告あり）と
+    `dumpsys deviceidle force-idle`（実験的）。実行は既存の
+    Shizuku / root / ワイヤレス自己接続のshell経路のみで、
+    未接続時は実行しない。新規権限・新規依存なし。これらの設定は
+    書き出し／読み込みJSONに含めない（読み込みで発火しないため）。
+    実機未検証。
   - ガラス適応拡大：AndroidLiquidGlassView 1.0.5へ更新。
     Android 17以降は屈折・色散を強めた正式対応、API 33未満は
     半透明サーフェスへフォールバック。カードは半透明ガラス調、
@@ -374,6 +407,7 @@ ColorOS向けのShizukuアプリ。ナビバー長押し・2回押し、電源�
 | Bouncy Castle | Legion of the Bouncy Castle | MIT-style | ライブラリ同梱（ペアリング暗号） |
 | かこって検索の呼び出し方式 | parallelcc/MiCTS | GPL-3.0 | 公開情報（方式・パラメータ）の参照のみ。コードは含まない |
 | Snap Keyのログ検知（KEYCODE_ACTION_BUTTON_CLICK / scan 735） | Damien-llado/snapkey-mapper | MIT | 公開情報の参照のみ |
+| originos-toolkit（バックグラウンド／タスクキル節のコマンド仕様） | cameleonnbss/originos-toolkit | MIT（Copyright (c) 2026 cameleonnbss） | 公開情報（コマンド仕様）の参照のみ。コードは含まない |
 | UI | OriginOS-MEMC（自作） | — | 移植 |
 
 SolCubeはソースアベイラブル（オープンソースではない）ため、

@@ -22,7 +22,10 @@ import java.security.cert.Certificate;
 import java.security.cert.CertificateFactory;
 import java.security.spec.PKCS8EncodedKeySpec;
 import java.util.Date;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 import org.bouncycastle.asn1.x500.X500Name;
 import org.bouncycastle.asn1.x509.SubjectPublicKeyInfo;
@@ -60,7 +63,7 @@ final class WirelessAdb {
         @Override protected String getDeviceName() { return "ColorKeys"; }
     }
 
-    private static Manager manager(Context c) throws Exception {
+    private static synchronized Manager manager(Context c) throws Exception {
         if (manager != null) return manager;
         android.content.SharedPreferences p = Config.prefs(c);
         String keyB64 = p.getString("adbPrivateKey", "");
@@ -122,6 +125,10 @@ final class WirelessAdb {
      * Blocking; call off the main thread.
      */
     static IKeyService connectAndLaunch(Context c) throws Exception {
+        return connectAndLaunch(c, null);
+    }
+
+    static IKeyService connectAndLaunch(Context c, Runnable onClose) throws Exception {
         Manager m = manager(c);
         if (!m.isConnected()) {
             boolean ok = m.autoConnect(c, 15000);
@@ -133,7 +140,7 @@ final class WirelessAdb {
         killLegacyDaemon();
         // Launch the daemon unless it is already up.
         try {
-            return new Proxy(c);
+            return new Proxy(c, onClose);
         } catch (Throwable notUp) {
             String apk = c.getApplicationInfo().sourceDir;
             // argv[0] = our uid; the daemon only accepts peer
@@ -150,7 +157,7 @@ final class WirelessAdb {
             while (System.currentTimeMillis() < deadline) {
                 Thread.sleep(400);
                 try {
-                    return new Proxy(c);
+                    return new Proxy(c, onClose);
                 } catch (Throwable t) {
                     last = t;
                 }
@@ -185,12 +192,14 @@ final class WirelessAdb {
         private final Writer out;
         private final Object writeLock = new Object();
         private final AtomicLong nextId = new AtomicLong(1);
-        private final ConcurrentHashMap<Long, JSONObject> replies =
+        private final ConcurrentHashMap<Long, CompletableFuture<JSONObject>> replies =
                 new ConcurrentHashMap<>();
+        private final Runnable onClose;
         private volatile IActionCallback callback;
         private volatile boolean closed = false;
 
-        Proxy(Context c) throws Exception {
+        Proxy(Context c, Runnable onClose) throws Exception {
+            this.onClose = onClose;
             socket = new LocalSocket();
             socket.connect(new LocalSocketAddress(ShellMain.SOCKET_NAME,
                     LocalSocketAddress.Namespace.ABSTRACT));
@@ -211,20 +220,40 @@ final class WirelessAdb {
                 try {
                     String line;
                     while ((line = in.readLine()) != null) {
-                        JSONObject o = new JSONObject(line);
+                        JSONObject o;
+                        try {
+                            o = new JSONObject(line);
+                        } catch (Throwable ignored) {
+                            continue;
+                        }
                         if (o.has("cb")) {
                             dispatch(o);
                         } else if (o.has("id")) {
-                            replies.put(o.optLong("id"), o);
+                            CompletableFuture<JSONObject> f =
+                                    replies.remove(o.optLong("id"));
+                            if (f != null) f.complete(o);
                         }
                     }
                 } catch (Throwable ignored) {
                 } finally {
-                    closed = true;
+                    markClosed();
                 }
             }, "ck-wireless-reader");
             reader.setDaemon(true);
             reader.start();
+        }
+
+        private void markClosed() {
+            if (closed) return;
+            closed = true;
+            RemoteException closedEx = new RemoteException("wireless daemon closed");
+            for (Long key : replies.keySet()) {
+                CompletableFuture<JSONObject> f = replies.remove(key);
+                if (f != null) f.completeExceptionally(closedEx);
+            }
+            if (onClose != null) {
+                try { onClose.run(); } catch (Throwable ignored) {}
+            }
         }
 
         private void dispatch(JSONObject o) {
@@ -259,31 +288,45 @@ final class WirelessAdb {
                 throws RemoteException {
             if (closed) throw new RemoteException("wireless daemon closed");
             long id = -1;
+            CompletableFuture<JSONObject> future = null;
             try {
                 if (waitReply) {
                     id = nextId.getAndIncrement();
                     req.put("id", id);
+                    future = new CompletableFuture<>();
+                    replies.put(id, future);
+                    if (closed) {
+                        replies.remove(id);
+                        throw new RemoteException("wireless daemon closed");
+                    }
                 }
                 synchronized (writeLock) {
                     out.write(req.toString());
                     out.write('\n');
                     out.flush();
                 }
+            } catch (RemoteException e) {
+                if (waitReply) replies.remove(id);
+                throw e;
             } catch (Exception e) {
+                if (waitReply) replies.remove(id);
                 throw new RemoteException(String.valueOf(e));
             }
             if (!waitReply) return null;
-            long deadline = System.currentTimeMillis() + 15000;
-            while (System.currentTimeMillis() < deadline) {
-                JSONObject r = replies.remove(id);
-                if (r != null) return r;
-                if (closed) throw new RemoteException("wireless daemon closed");
-                try { Thread.sleep(20); } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    throw new RemoteException("interrupted");
-                }
+            try {
+                return future.get(15, TimeUnit.SECONDS);
+            } catch (TimeoutException e) {
+                throw new RemoteException("wireless daemon timeout");
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new RemoteException("interrupted");
+            } catch (Exception e) {
+                Throwable cause = e.getCause();
+                if (cause instanceof RemoteException) throw (RemoteException) cause;
+                throw new RemoteException(String.valueOf(cause != null ? cause : e));
+            } finally {
+                replies.remove(id);
             }
-            throw new RemoteException("wireless daemon timeout");
         }
 
         private JSONObject req(String m) {
@@ -361,7 +404,7 @@ final class WirelessAdb {
 
         @Override public void destroy() {
             try { call(req("destroy"), false); } catch (Throwable ignored) {}
-            closed = true;
+            markClosed();
             try { socket.close(); } catch (Throwable ignored) {}
         }
     }

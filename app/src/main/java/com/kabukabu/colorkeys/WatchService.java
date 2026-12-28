@@ -14,6 +14,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.ServiceConnection;
+import android.content.res.Configuration;
 import android.content.pm.LauncherApps;
 import android.content.pm.PackageManager;
 import android.content.pm.ShortcutInfo;
@@ -92,6 +93,7 @@ public class WatchService extends Service {
     private CameraManager.TorchCallback torchCallback;
     private boolean bindPending = false;
     private boolean waitingForShizuku = false;
+    private volatile String activeMode = "shizuku";
     private int generation = 0;
     private int rebindAttempts = 0;
     private final java.util.concurrent.ExecutorService binderExec =
@@ -182,6 +184,7 @@ public class WatchService extends Service {
     };
 
     private final Shizuku.OnBinderReceivedListener binderReceived = () -> {
+        if (!"shizuku".equals(activeMode)) return;
         if (waitingForShizuku) {
             waitingForShizuku = false;
             waiting = false;
@@ -193,6 +196,7 @@ public class WatchService extends Service {
     };
 
     private final Shizuku.OnBinderDeadListener binderDead = () -> {
+        if (!"shizuku".equals(activeMode)) return;
         service = null;
         bindPending = false;
         handler.removeCallbacks(rebind);
@@ -400,7 +404,7 @@ public class WatchService extends Service {
         @Override public void onHoldRamp(String triggerId, boolean start,
                                          int durationMs) {
             handler.post(() -> {
-                if (start) startHoldRamp(durationMs);
+                if (start) startHoldRamp(triggerId, durationMs);
                 else stopHoldRamp();
             });
         }
@@ -410,9 +414,17 @@ public class WatchService extends Service {
                 int other = "snap".equals(target)
                         ? Config.codeCamera(WatchService.this)
                         : Config.prefs(WatchService.this).getInt("codeSnap", 735);
-                if (code == 114 || code == 115 || code == 116 || code == other) {
+                if (code <= 0 || code > 0x2ff || code == 114 || code == 115
+                        || code == 116 || code == other) {
                     Toast.makeText(WatchService.this,
                             I18n.t("そのコードは使えない（電源/音量/重複）: ") + code,
+                            Toast.LENGTH_LONG).show();
+                    return;
+                }
+                if ("camera".equals(target)
+                        && (code == 720 || code == 725 || code == 726 || code == 727)) {
+                    Toast.makeText(WatchService.this,
+                            I18n.t("そのコードは使えない（カメラのタッチ/スライド等）: ") + code,
                             Toast.LENGTH_LONG).show();
                     return;
                 }
@@ -539,11 +551,14 @@ public class WatchService extends Service {
     }
 
     private boolean isBluetoothConnected() {
-        if (!btConnectedAddrs.isEmpty()) return true;
         try {
             BluetoothManager bm = getSystemService(BluetoothManager.class);
             BluetoothAdapter adapter = bm != null ? bm.getAdapter() : null;
-            if (adapter == null || !adapter.isEnabled()) return false;
+            if (adapter == null || !adapter.isEnabled()) {
+                btConnectedAddrs.clear();
+                return false;
+            }
+            if (!btConnectedAddrs.isEmpty()) return true;
             // 4 = HID_HOST (no public constant in this SDK stub)
             int[] profiles = {BluetoothProfile.HEADSET, BluetoothProfile.A2DP,
                     4, BluetoothProfile.GATT};
@@ -585,7 +600,14 @@ public class WatchService extends Service {
         screenReceiver = new BroadcastReceiver() {
             @Override public void onReceive(Context context, Intent intent) {
                 String a = intent != null ? intent.getAction() : null;
-                if (BluetoothDevice.ACTION_ACL_CONNECTED.equals(a)
+                if (BluetoothAdapter.ACTION_STATE_CHANGED.equals(a)) {
+                    int state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE,
+                            BluetoothAdapter.ERROR);
+                    if (state == BluetoothAdapter.STATE_OFF
+                            || state == BluetoothAdapter.STATE_TURNING_OFF) {
+                        btConnectedAddrs.clear();
+                    }
+                } else if (BluetoothDevice.ACTION_ACL_CONNECTED.equals(a)
                         || BluetoothDevice.ACTION_ACL_DISCONNECTED.equals(a)) {
                     try {
                         BluetoothDevice dev = intent.getParcelableExtra(
@@ -608,6 +630,7 @@ public class WatchService extends Service {
         filter.addAction(Intent.ACTION_USER_PRESENT);
         filter.addAction(Intent.ACTION_POWER_CONNECTED);
         filter.addAction(Intent.ACTION_POWER_DISCONNECTED);
+        filter.addAction(BluetoothAdapter.ACTION_STATE_CHANGED);
         filter.addAction(BluetoothDevice.ACTION_ACL_CONNECTED);
         filter.addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED);
         try {
@@ -627,7 +650,9 @@ public class WatchService extends Service {
                 };
                 cm.registerDefaultNetworkCallback(wifiCallback);
             }
-        } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {
+            wifiCallback = null;
+        }
         if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(screenReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
         } else {
@@ -639,9 +664,11 @@ public class WatchService extends Service {
             torchCallback = new CameraManager.TorchCallback() {
                 @Override public void onTorchModeChanged(String cameraId, boolean enabled) {
                     torchState.put(cameraId, enabled);
+                    if (!enabled) torchLevel.remove(cameraId);
                 }
                 @Override public void onTorchModeUnavailable(String cameraId) {
                     torchState.put(cameraId, false);
+                    torchLevel.remove(cameraId);
                 }
             };
             try { cm.registerTorchCallback(torchCallback, handler); } catch (Throwable ignored) {}
@@ -688,7 +715,11 @@ public class WatchService extends Service {
         if (running) {
             try { Shizuku.unbindUserService(args(getPackageName()), conn, false); }
             catch (Throwable ignored) {}
+            try { RootService.unbind(conn); }
+            catch (Throwable ignored) {}
             running = false;
+            waiting = false;
+            bindPending = false;
             service = null;
             message = I18n.t("停止中");
         }
@@ -697,6 +728,15 @@ public class WatchService extends Service {
     }
 
     @Override public IBinder onBind(Intent intent) { return null; }
+
+    @Override public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        // Redundant rotation sync: DisplayListener alone can miss
+        // the rotation change on some builds, leaving KeyService
+        // with a stale portrait rotation in landscape (nav-bar
+        // band then never matches). Config changes always fire.
+        pushDisplayState();
+    }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent != null ? intent.getAction() : null;
@@ -740,7 +780,10 @@ public class WatchService extends Service {
         if (ACTION_PAUSE.equals(action) || ACTION_RESUME.equals(action)) {
             boolean pause = ACTION_PAUSE.equals(action);
             Config.prefs(this).edit().putBoolean("pausedAll", pause).apply();
-            message = pause ? I18n.t("一時停止中") : I18n.t("稼働中");
+            message = pause ? I18n.t("一時停止中")
+                    : (service != null ? I18n.t("稼働中")
+                            : waiting ? I18n.t("Shizukuの起動を待っている…")
+                            : running ? I18n.t("接続中…") : I18n.t("停止中"));
             notifyTile();
             if (service != null) configureDirect();
             startForeground(1, notification());
@@ -767,6 +810,7 @@ public class WatchService extends Service {
 
     private void start() {
         String mode = Config.connectionMode(this);
+        activeMode = mode;
         if ("root".equals(mode)) { startRoot(); return; }
         if ("wireless".equals(mode)) { startWireless(); return; }
         if (running && service != null) {
@@ -835,6 +879,9 @@ public class WatchService extends Service {
 
     /** Root mode (v0.6.0): KeyService in a root process via libsu. */
     private void startRoot() {
+        waitingForShizuku = false;
+        waiting = false;
+        handler.removeCallbacks(giveUpWaiting);
         if (running && service != null) {
             syncProximitySensor();
             configureDirect();
@@ -843,7 +890,7 @@ public class WatchService extends Service {
         if (running && bindPending) return;
         running = true;
         bindPending = true;
-        generation++;
+        final int gen = ++generation;
         message = I18n.t("接続中…");
         notifyTile();
         syncProximitySensor();
@@ -856,7 +903,7 @@ public class WatchService extends Service {
             catch (Throwable t) { rootOk = false; }
             final boolean ok = rootOk;
             handler.post(() -> {
-                if (!running) return;
+                if (!running || gen != generation) return;
                 if (!ok) {
                     // libsu caches a non-root shell; drop it so a later
                     // grant can succeed without restarting the app.
@@ -878,6 +925,9 @@ public class WatchService extends Service {
 
     /** Wireless-debugging mode (v0.6.0): self-connect via libadb. */
     private void startWireless() {
+        waitingForShizuku = false;
+        waiting = false;
+        handler.removeCallbacks(giveUpWaiting);
         if (running && service != null) {
             syncProximitySensor();
             configureDirect();
@@ -896,7 +946,7 @@ public class WatchService extends Service {
         }
         running = true;
         bindPending = true;
-        generation++;
+        final int gen = ++generation;
         message = I18n.t("接続中…");
         notifyTile();
         syncProximitySensor();
@@ -905,9 +955,19 @@ public class WatchService extends Service {
                 .putBoolean("manualStop", false).apply();
         new Thread(() -> {
             try {
-                IKeyService s = WirelessAdb.connectAndLaunch(this);
+                Runnable onClose = () -> handler.post(() -> {
+                    if (gen != generation || !"wireless".equals(activeMode)) return;
+                    service = null;
+                    bindPending = false;
+                    if (running) {
+                        message = I18n.t("切断された（再接続中）");
+                        notifyTile();
+                        scheduleRebind();
+                    }
+                });
+                IKeyService s = WirelessAdb.connectAndLaunch(this, onClose);
                 handler.post(() -> {
-                    if (!running) {
+                    if (!running || gen != generation) {
                         try { s.destroy(); } catch (Throwable ignored) {}
                         return;
                     }
@@ -926,7 +986,7 @@ public class WatchService extends Service {
                 });
             } catch (Throwable t) {
                 handler.post(() -> {
-                    if (running) {
+                    if (running && gen == generation) {
                         failStart(I18n.t("接続に失敗: ") + t.getMessage());
                     }
                 });
@@ -946,6 +1006,7 @@ public class WatchService extends Service {
     }
 
     private void stopAll() {
+        stopHoldRamp();
         IKeyService s = service;
         service = null;
         running = false;
@@ -1033,47 +1094,92 @@ public class WatchService extends Service {
     // ---------- CTS hold ramp + toggle feedback (v0.5.0) ----------
 
     private long rampEndsAt = 0;
+    private int rampGen = 0;
+    private boolean rampPlaying = false;
+    private Runnable pendingRampTask = null;
 
-    /** Haptic crescendo while a CTS hold is in progress: one
-     *  waveform whose amplitude steps up over the hold duration
-     *  (original implementation; no overlay/visual surface is
-     *  available to a background service without extra permission,
-     *  so the visual side is the CTS UI itself / feedback toast). */
-    private void startHoldRamp(int durationMs) {
+    /** Haptic crescendo while a CTS hold is in progress.
+     *  For nav_hold, vibrate is NOT called at all during the initial
+     *  grace period (navHoldRampDelayMs, default 180 ms, clamped so
+     *  short navHoldMs values such as 200 ms still work cleanly).
+     *  Using postDelayed instead of a leading zero-amplitude waveform
+     *  segment guarantees no motor kick on brief taps or on the first
+     *  tap of a double tap across all vibrator HALs. */
+    private void startHoldRamp(String triggerId, int durationMs) {
+        stopHoldRamp();
+        if (Config.prefs(this).getBoolean("pausedAll", false)) return;
         if (!Config.prefs(this).getBoolean("vibrate", true)) return;
         Vibrator v = getSystemService(Vibrator.class);
         if (v == null || !v.hasVibrator()) return;
-        int total = Math.max(120, Math.min(1000, durationMs));
-        int steps = Math.max(3, total / 60);
-        long[] timings = new long[steps + 1];
-        int[] amps = new int[steps + 1];
-        timings[0] = 0;
-        amps[0] = 0;
-        for (int i = 1; i <= steps; i++) {
-            timings[i] = total / steps;
-            // 40 -> 255 ramp
-            amps[i] = 40 + (215 * i) / steps;
-        }
-        rampEndsAt = System.currentTimeMillis() + total;
-        try {
-            VibrationEffect effect =
-                    VibrationEffect.createWaveform(timings, amps, -1);
-            if (Build.VERSION.SDK_INT >= 33) {
-                v.vibrate(effect, new VibrationAttributes.Builder()
-                        .setUsage(VibrationAttributes.USAGE_ACCESSIBILITY)
-                        .build());
-            } else {
-                v.vibrate(effect);
+        final int total = Math.max(120, Math.min(1000, durationMs));
+        final int rawDelay = "nav_hold".equals(triggerId)
+                ? Config.prefs(this).getInt("navHoldRampDelayMs", 180) : 0;
+        // Always leave at least 80 ms for the crescendo so navHoldMs=200
+        // becomes e.g. 120 ms silent + 80 ms ramp.
+        final int delay = Math.max(0, Math.min(rawDelay, total - 80));
+        final int rampDuration = total - delay;
+        final int myGen = ++rampGen;
+        Runnable startTask = () -> {
+            if (myGen != rampGen) return;
+            pendingRampTask = null;
+            if (Config.prefs(this).getBoolean("pausedAll", false)) return;
+            if (!Config.prefs(this).getBoolean("vibrate", true)) return;
+            Vibrator vib = getSystemService(Vibrator.class);
+            if (vib == null || !vib.hasVibrator()) return;
+            int steps = Math.max(3, Math.min(8, rampDuration / 40));
+            long[] timings = new long[steps + 1];
+            int[] amps = new int[steps + 1];
+            timings[0] = 0;
+            amps[0] = 0;
+            int stepMs = rampDuration / steps;
+            int sum = 0;
+            for (int i = 1; i <= steps; i++) {
+                int seg = (i == steps) ? (rampDuration - sum) : stepMs;
+                timings[i] = Math.max(1, seg);
+                sum += seg;
+                // 40 -> 255 ramp
+                amps[i] = 40 + (215 * i) / steps;
             }
-        } catch (Throwable ignored) {}
+            rampEndsAt = System.currentTimeMillis() + rampDuration;
+            rampPlaying = true;
+            try {
+                VibrationEffect effect =
+                        VibrationEffect.createWaveform(timings, amps, -1);
+                if (Build.VERSION.SDK_INT >= 33) {
+                    vib.vibrate(effect, new VibrationAttributes.Builder()
+                            .setUsage(VibrationAttributes.USAGE_ACCESSIBILITY)
+                            .build());
+                } else {
+                    vib.vibrate(effect);
+                }
+            } catch (Throwable ignored) {
+                rampPlaying = false;
+                rampEndsAt = 0;
+            }
+        };
+        if (delay <= 0) {
+            startTask.run();
+        } else {
+            pendingRampTask = startTask;
+            handler.postDelayed(startTask, delay);
+        }
     }
 
     private void stopHoldRamp() {
-        // Near/after the natural end the waveform is done and the
-        // fire-time vibrate may already be playing; cancelling then
-        // would kill that instead. Only cancel a ramp cut short
-        // (move-cancel / early release).
-        if (System.currentTimeMillis() > rampEndsAt - 40) return;
+        rampGen++;
+        if (pendingRampTask != null) {
+            handler.removeCallbacks(pendingRampTask);
+            pendingRampTask = null;
+        }
+        // Only cancel an actively playing ramp cut short before its
+        // natural end; never touch a fire-time vibration (e.g.
+        // nav_double firing right after the first tap is cancelled).
+        if (!rampPlaying) return;
+        rampPlaying = false;
+        if (System.currentTimeMillis() > rampEndsAt - 40) {
+            rampEndsAt = 0;
+            return;
+        }
         Vibrator v = getSystemService(Vibrator.class);
         if (v != null) {
             try { v.cancel(); } catch (Throwable ignored) {}
@@ -1380,16 +1486,24 @@ public class WatchService extends Service {
                 String cur = shellSync("settings get system screen_off_timeout");
                 int orig = 30000;
                 try { orig = Integer.parseInt(cur.trim()); } catch (Exception ignored) {}
+                String putOut = shellSync("settings put system screen_off_timeout 2147483647");
+                if (putOut == null) {
+                    toastAsync(I18n.t("画面常時点灯の切替に失敗した"));
+                    return;
+                }
                 Config.prefs(this).edit()
                         .putInt("keepAwakeOrigTimeout", orig)
                         .putBoolean("keepAwakeOn", true).apply();
-                shellSync("settings put system screen_off_timeout 2147483647");
                 diagLog("keep_awake on (orig timeout=" + orig + ")");
                 toggleFeedback(I18n.t("画面常時点灯 ON"), true);
             } else {
                 int orig = Config.prefs(this).getInt("keepAwakeOrigTimeout", 30000);
                 if (orig <= 0 || orig == Integer.MAX_VALUE) orig = 30000;
-                shellSync("settings put system screen_off_timeout " + orig);
+                String putOut = shellSync("settings put system screen_off_timeout " + orig);
+                if (putOut == null) {
+                    toastAsync(I18n.t("画面常時点灯の切替に失敗した"));
+                    return;
+                }
                 Config.prefs(this).edit().putBoolean("keepAwakeOn", false).apply();
                 diagLog("keep_awake off (timeout restored=" + orig + ")");
                 toggleFeedback(I18n.t("画面常時点灯 OFF"), false);
@@ -1667,7 +1781,11 @@ public class WatchService extends Service {
                     + "' >/dev/null 2>&1 & echo $! > " + pidFile + "; cat "
                     + pidFile + ")");
             diagLog("screen_record started pid=" + out + " path=" + path);
-            toggleFeedback(I18n.t("画面録画を開始した（最大3分）"), true);
+            if (out != null && out.trim().matches("[0-9]+")) {
+                toggleFeedback(I18n.t("画面録画を開始した（最大3分）"), true);
+            } else {
+                toastAsync(I18n.t("画面録画の開始に失敗した"));
+            }
         }).start();
     }
 

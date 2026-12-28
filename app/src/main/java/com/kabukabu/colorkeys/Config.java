@@ -403,6 +403,7 @@ final class Config {
             case "codeSnap":
             case "codeCamera": return clampNum(v, 1, 0x2ff);
             case "navHoldMs": return clampNum(v, 200, 800);
+            case "navHoldRampDelayMs": return clampNum(v, 0, 500);
             case "longMs": return clampNum(v, 300, 1000);
             case "doubleMs": return clampNum(v, 200, 600);
             case "navDoubleMs": return clampNum(v, 200, 800);

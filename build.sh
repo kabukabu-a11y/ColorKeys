@@ -21,7 +21,12 @@ done
 # Without aidl the app crashes at startup as soon as the Shizuku manager
 # delivers the binder (Shizuku.onBinderReceived -> IShizukuService$Stub
 # -> NoClassDefFoundError). All four are 13.1.5 from Maven Central.
-DEPS_CP="$OUT/deps/shizuku-api/classes.jar:$OUT/deps/shizuku-provider/classes.jar:$OUT/deps/shizuku-aidl/classes.jar:$OUT/deps/shizuku-shared/classes.jar:$OUT/deps/liquidglass/classes.jar:$OUT/deps/libsu-core/classes.jar:$OUT/deps/libsu-service/classes.jar:$OUT/deps/libadb/classes.jar:$OUT/deps/spake2/classes.jar:deps/bcprov.jar:deps/bcpkix.jar:deps/bcutil.jar"
+DEPS_CP="$OUT/deps/shizuku-api/classes.jar:$OUT/deps/shizuku-provider/classes.jar:$OUT/deps/shizuku-aidl/classes.jar:$OUT/deps/shizuku-shared/classes.jar:$OUT/deps/liquidglass/classes.jar:$OUT/deps/dynamicanimation/classes.jar:$OUT/deps/androidx-core/classes.jar:deps/collection.jar:deps/annotation.jar:deps/lifecycle-common.jar:deps/arch-core-common.jar:$OUT/deps/lifecycle-runtime/classes.jar:$OUT/deps/versionedparcelable/classes.jar:$OUT/deps/libsu-core/classes.jar:$OUT/deps/libsu-service/classes.jar:$OUT/deps/libadb/classes.jar:$OUT/deps/spake2/classes.jar:deps/bcprov.jar:deps/bcpkix.jar:deps/bcutil.jar"
+
+# liquidglass references androidx.dynamicanimation (SpringAnimation
+# etc.); its transitive collection/core/annotation must be bundled
+# too, or the glass pill dies with NoClassDefFoundError. The dex
+# guard below once hid this: ^L(android also matches Landroidx.
 
 # AIDL
 "$BT/aidl" -Iapp/src/main/aidl -o"$OUT/gen" \
@@ -34,7 +39,7 @@ DEPS_CP="$OUT/deps/shizuku-api/classes.jar:$OUT/deps/shizuku-provider/classes.ja
 "$BT/aapt2" link -I "$ANDROID_JAR" \
   --manifest app/src/main/AndroidManifest.xml \
   --java "$OUT/gen" \
-  --version-code 23 --version-name 0.6.0 \
+  --version-code 24 --version-name 0.6.1 \
   -o "$OUT/unsigned.apk" "$OUT/res.zip"
 
 # Regression guard: AAR manifests are NOT merged by this manual build.
@@ -64,6 +69,34 @@ public final class R {
 }
 EOF
 
+# androidx-core likewise ships no R class; generate it from its
+# R.txt so core classes referencing R$* resolve. The values are
+# not merged resources -- the only core entry point used here is
+# ViewCompat (via dynamicanimation), which reads no resources.
+mkdir -p "$OUT/gen/androidx/core"
+python3 - "$OUT/gen/androidx/core/R.java" <<'PYEOF'
+import sys, zipfile, collections
+fields = collections.defaultdict(list)
+with zipfile.ZipFile("deps/androidx-core.aar") as z:
+    for line in z.read("R.txt").decode().splitlines():
+        parts = line.split()
+        if len(parts) == 4 and parts[0] == "int":
+            fields[parts[1]].append((parts[2], parts[3]))
+        elif len(parts) >= 4 and parts[0] == "int[]":
+            fields[parts[1]].append((parts[2], None))
+out = ["package androidx.core;", "public final class R {"]
+for cls in sorted(fields):
+    out.append("    public static final class %s {" % cls)
+    for name, val in fields[cls]:
+        if val is None:
+            out.append("        public static final int[] %s = new int[0];" % name)
+        else:
+            out.append("        public static final int %s = %s;" % (name, val))
+    out.append("    }")
+out.append("}")
+open(sys.argv[1], "w").write("\n".join(out) + "\n")
+PYEOF
+
 # compile
 find app/src/main/java "$OUT/gen" -name '*.java' > "$OUT/sources.txt"
 javac -g:none -source 8 -target 8 -encoding UTF-8 \
@@ -79,6 +112,14 @@ javac -g:none -source 8 -target 8 -encoding UTF-8 \
   "$OUT/deps/shizuku-aidl/classes.jar" \
   "$OUT/deps/shizuku-shared/classes.jar" \
   "$OUT/deps/liquidglass/classes.jar" \
+  "$OUT/deps/dynamicanimation/classes.jar" \
+  "$OUT/deps/androidx-core/classes.jar" \
+  "deps/collection.jar" \
+  "deps/annotation.jar" \
+  "deps/lifecycle-common.jar" \
+  "deps/arch-core-common.jar" \
+  "$OUT/deps/lifecycle-runtime/classes.jar" \
+  "$OUT/deps/versionedparcelable/classes.jar" \
   "$OUT/deps/libsu-core/classes.jar" \
   "$OUT/deps/libsu-service/classes.jar" \
   "$OUT/deps/libadb/classes.jar" \
@@ -95,7 +136,7 @@ DEFINED=$("$BT/dexdump" "$OUT/dex/classes.dex" 2>/dev/null \
   | awk -F"'" '/Class descriptor/{print $2}' | sort -u)
 REFS=$(strings "$OUT/dex/classes.dex" | grep -oE 'L[a-zA-Z0-9_$]+(/[a-zA-Z0-9_$]+)+;' | sort -u)
 MISSING=$(comm -23 <(echo "$REFS") <(echo "$DEFINED") \
-  | grep -vE '^L(android|java|javax|kotlin|dalvik|sun|jdk|org/xml|org/json|org/w3c|com/android)' \
+  | grep -vE '^L(android/|java/|javax/|kotlin/|dalvik/|sun/|jdk/|org/xml/|org/xmlpull/|org/json/|org/w3c/|com/android/)' \
   | grep -vE '^(LL|Lorg/bouncycastle/)' || true)
 # BouncyCastle (wireless pairing) ships string references to optional
 # classes it does not bundle; those are not load-time references, so
@@ -136,6 +177,6 @@ fi
 mkdir -p "$HOME/workspace/your_files"
 "$BT/apksigner" sign --ks "$KS" --ks-key-alias colorkeys \
   --ks-pass "pass:$KS_PASS" --key-pass "pass:$KS_PASS" \
-  --out "$HOME/workspace/your_files/ColorKeys-0.6.0.apk" "$OUT/aligned.apk"
-"$BT/apksigner" verify --print-certs "$HOME/workspace/your_files/ColorKeys-0.6.0.apk" | head -3
-ls -la "$HOME/workspace/your_files/ColorKeys-0.6.0.apk"
+  --out "$HOME/workspace/your_files/ColorKeys-0.6.1.apk" "$OUT/aligned.apk"
+"$BT/apksigner" verify --print-certs "$HOME/workspace/your_files/ColorKeys-0.6.1.apk" | head -3
+ls -la "$HOME/workspace/your_files/ColorKeys-0.6.1.apk"
