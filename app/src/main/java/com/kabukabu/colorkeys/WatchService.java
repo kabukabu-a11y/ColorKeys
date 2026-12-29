@@ -2,6 +2,7 @@ package com.kabukabu.colorkeys;
 
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import android.app.AlarmManager;
 import android.app.KeyguardManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -44,6 +45,7 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.os.RemoteException;
+import android.os.SystemClock;
 import android.os.VibrationAttributes;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
@@ -72,6 +74,7 @@ public class WatchService extends Service {
     static final String ACTION_TEST_CTS = "test_cts";
     static final String ACTION_LEARN = "learn";
     static final String ACTION_TEST_TRIGGER = "test_trigger";
+    static final String ACTION_RESTART = "restart";
     static final String ACTION_PAUSE = "pause";
     static final String ACTION_RESUME = "resume";
     static final String EXTRA_TARGET = "target";
@@ -222,6 +225,9 @@ public class WatchService extends Service {
         }
     }
 
+    private static final Handler APP_HANDLER = new Handler(Looper.getMainLooper());
+    private static Runnable pendingRestart = null;
+
     static void send(Context c, String action) {
         Intent i = new Intent(c, WatchService.class).setAction(action);
         try {
@@ -230,6 +236,19 @@ public class WatchService extends Service {
         } catch (Throwable t) {
             try { c.startService(i); } catch (Throwable ignored) {}
         }
+    }
+
+    /** Stops and restarts WatchService using the application context so
+     *  Activity.recreate() never cancels the delayed ACTION_START. */
+    static void restart(Context c) {
+        final Context app = c.getApplicationContext();
+        if (pendingRestart != null) APP_HANDLER.removeCallbacks(pendingRestart);
+        send(app, ACTION_STOP);
+        pendingRestart = () -> {
+            pendingRestart = null;
+            send(app, ACTION_START);
+        };
+        APP_HANDLER.postDelayed(pendingRestart, 800);
     }
 
     static void push(Context c) {
@@ -445,14 +464,12 @@ public class WatchService extends Service {
             bindPending = false;
             handler.removeCallbacks(bindTimeout);
             if (!running) {
-                try { Shizuku.unbindUserService(args(getPackageName()), conn, true); }
-                catch (Throwable ignored) {}
+                unbindConn();
                 return;
             }
             if (binder == null || !binder.pingBinder()) {
                 message = I18n.t("接続に失敗（サービスが応答しない）");
-                try { Shizuku.unbindUserService(args(getPackageName()), conn, true); }
-                catch (Throwable ignored) {}
+                unbindConn();
                 if (running) scheduleRebind();
                 return;
             }
@@ -482,8 +499,12 @@ public class WatchService extends Service {
     };
 
     private void unbindConn() {
-        try { Shizuku.unbindUserService(args(getPackageName()), conn, true); }
-        catch (Throwable ignored) {}
+        if ("root".equals(activeMode)) {
+            try { RootService.unbind(conn); } catch (Throwable ignored) {}
+        } else if ("shizuku".equals(activeMode)) {
+            try { Shizuku.unbindUserService(args(getPackageName()), conn, true); }
+            catch (Throwable ignored) {}
+        }
     }
 
     private void syncProximitySensor() {
@@ -676,6 +697,12 @@ public class WatchService extends Service {
     }
 
     @Override public void onDestroy() {
+        // Revive if the system tore us down while the user still
+        // wants us running. Every intentional stop path clears
+        // desiredRunning or sets manualStop first, so this cannot
+        // resurrect a manually stopped service.
+        scheduleRestart();
+        stopHoldRamp();
         handler.removeCallbacksAndMessages(null);
         if (islandView != null) {
             TextView tv = islandView;
@@ -713,21 +740,118 @@ public class WatchService extends Service {
             try { cm.unregisterTorchCallback(torchCallback); } catch (Throwable ignored) {}
         }
         if (running) {
-            try { Shizuku.unbindUserService(args(getPackageName()), conn, false); }
-            catch (Throwable ignored) {}
-            try { RootService.unbind(conn); }
-            catch (Throwable ignored) {}
+            IKeyService s = service;
+            String mode = activeMode;
             running = false;
             waiting = false;
             bindPending = false;
             service = null;
+            generation++;
             message = I18n.t("停止中");
+            if ("wireless".equals(mode) && s != null) {
+                new Thread(() -> {
+                    try { s.destroy(); } catch (Throwable ignored) {}
+                }, "ck-wireless-close").start();
+            }
+            try { Shizuku.unbindUserService(args(getPackageName()), conn, false); }
+            catch (Throwable ignored) {}
+            try { RootService.unbind(conn); }
+            catch (Throwable ignored) {}
         }
         binderExec.shutdownNow();
         super.onDestroy();
     }
 
     @Override public IBinder onBind(Intent intent) { return null; }
+
+    // HyperOS task-removal survival (K100 Pro / HyperOS 4.0.7.0):
+    // swiping ColorKeys out of Recents killed the watcher even with
+    // autostart allowed, battery unrestricted and the task locked --
+    // the FGS notification stayed up but the nav-bar trigger was
+    // dead. stopWithTask=false in the manifest is the first line of
+    // defence; this is the second, for ROMs that kill the process
+    // anyway (or leave the service alive with a dead KeyService
+    // binder, which a plain ACTION_START would not rebind).
+    // Only revives when the user actually wants it running:
+    // desiredRunning && !manualStop, same gate as BootReceiver.
+    // ACTION_STOP cancels the pending alarm in stopAll(), and the
+    // restart itself re-checks the gate, so a manual stop can
+    // never be undone by a stale alarm.
+    private static final int RESTART_REQUEST = 2;
+    private static final long RESTART_DELAY_MS = 1000;
+
+    private PendingIntent restartPendingIntent() {
+        return PendingIntent.getForegroundService(this, RESTART_REQUEST,
+                new Intent(this, WatchService.class).setAction(ACTION_RESTART),
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+    }
+
+    private boolean shouldRevive() {
+        return Config.prefs(this).getBoolean("desiredRunning", false)
+                && !Config.prefs(this).getBoolean("manualStop", false);
+    }
+
+    private void scheduleRestart() {
+        if (!shouldRevive()) return;
+        AlarmManager am = getSystemService(AlarmManager.class);
+        if (am == null) return;
+        long at = SystemClock.elapsedRealtime() + RESTART_DELAY_MS;
+        PendingIntent pi = restartPendingIntent();
+        try {
+            am.setExactAndAllowWhileIdle(
+                    AlarmManager.ELAPSED_REALTIME_WAKEUP, at, pi);
+        } catch (Throwable t) {
+            // No exact-alarm permission (Android 12+ default): an
+            // inexact alarm still revives us, just possibly later.
+            try {
+                am.setAndAllowWhileIdle(
+                        AlarmManager.ELAPSED_REALTIME_WAKEUP, at, pi);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private void cancelScheduledRestart() {
+        AlarmManager am = getSystemService(AlarmManager.class);
+        if (am != null) {
+            try { am.cancel(restartPendingIntent()); }
+            catch (Throwable ignored) {}
+        }
+    }
+
+    @Override public void onTaskRemoved(Intent rootIntent) {
+        scheduleRestart();
+        super.onTaskRemoved(rootIntent);
+    }
+
+    /** Forced rebind after task removal: the service may still be
+     *  alive with a stale/dead KeyService, in which case start()
+     *  would see running && service != null and do nothing. Tear
+     *  the binding down (without touching desiredRunning /
+     *  manualStop -- this is not a user stop) and start fresh. */
+    private void restartService() {
+        if (!shouldRevive()) {
+            stopForeground(STOP_FOREGROUND_REMOVE);
+            stopSelf();
+            return;
+        }
+        IKeyService s = service;
+        service = null;
+        running = false;
+        waiting = false;
+        bindPending = false;
+        waitingForShizuku = false;
+        generation++;
+        handler.removeCallbacks(bindTimeout);
+        handler.removeCallbacks(giveUpWaiting);
+        handler.removeCallbacks(rebind);
+        new Thread(() -> {
+            try { if (s != null) s.destroy(); } catch (Exception ignored) {}
+        }).start();
+        try { Shizuku.unbindUserService(args(getPackageName()), conn, true); }
+        catch (Throwable ignored) {}
+        try { RootService.unbind(conn); } catch (Throwable ignored) {}
+        start();
+    }
 
     @Override public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
@@ -744,6 +868,10 @@ public class WatchService extends Service {
         if (ACTION_STOP.equals(action)) {
             stopAll();
             return START_NOT_STICKY;
+        }
+        if (ACTION_RESTART.equals(action)) {
+            restartService();
+            return START_STICKY;
         }
         if (ACTION_TEST_CTS.equals(action)) {
             IKeyService s = service;
@@ -1006,6 +1134,7 @@ public class WatchService extends Service {
     }
 
     private void stopAll() {
+        cancelScheduledRestart();
         stopHoldRamp();
         IKeyService s = service;
         service = null;

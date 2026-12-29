@@ -58,7 +58,15 @@
             android:exported="true"
             android:multiprocess="false"
             android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+        <!-- stopWithTask=false: swiping the app out of Recents must not
+             stop the watcher. HyperOS (verified on K100 Pro, HyperOS
+             4.0.7.0) kills it on task removal otherwise, leaving the
+             notification up but the nav-bar trigger dead; ColorOS
+             survives even without this. WatchService.onTaskRemoved
+             additionally schedules a restart in case the ROM kills
+             the process anyway. -->
         <service android:name=".WatchService" android:exported="false"
+            android:stopWithTask="false"
             android:foregroundServiceType="specialUse">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Watches hardware keys and the navigation bar via Shizuku to run user-assigned actions." />

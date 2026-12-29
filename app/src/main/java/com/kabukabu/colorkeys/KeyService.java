@@ -2887,49 +2887,117 @@ public class KeyService extends IKeyService.Stub {
     }
 
     /**
-     * Is the navigation bar currently visible? Parsed from
-     * `dumpsys window windows` (the NavigationBar window's
-     * isVisible / mViewVisibility). Returns null when it cannot be
-     * determined on this build -- callers must then allow the
-     * action (never break CTS on a parse failure) and log it.
+     * Is the navigation bar currently visible? Returns null when it
+     * cannot be determined on this build -- callers must then allow
+     * the action (never break CTS on a parse failure) and log it.
+     *
+     * Signals, strongest first (2026-12-29: the plain
+     * isVisible/mViewVisibility check let CTS fire in fullscreen on
+     * some builds, where the NavigationBar window stays "visible"
+     * but transparent / hidden by the policy):
+     *  1. PhoneWindowManager mSystemUiFlags HIDE_NAVIGATION (0x2)
+     *     from `dumpsys window policy` -- the app asked to hide it.
+     *  2. Per NavigationBar window in `dumpsys window windows`:
+     *     isVisible, else mViewVisibility, overridden to hidden by
+     *     mShownAlpha/mAlpha == 0, mLastHidden=true, or an empty
+     *     mFrame. Any truly visible nav window wins (landscape can
+     *     list a hidden portrait window first; 2026-12-27 report).
      */
     private Boolean navBarVisible() {
         try {
-            String out = shell("dumpsys window windows"
-                    + " | grep -A 40 -i 'NavigationBar' | head -n 240");
-            if (out == null || out.isEmpty()
-                    || out.toLowerCase(Locale.US).contains("error")) {
-                return null;
-            }
-            // Scan EVERY NavigationBar window, not just the first:
-            // in landscape some builds keep a hidden portrait
-            // NavigationBar window listed before the visible one,
-            // and returning FALSE on that first hit suppressed CTS
-            // in landscape entirely (device report 2026-12-27).
-            // Any visible nav window wins; FALSE only when nav
-            // windows were seen and none of them is visible.
+            String out = shell("dumpsys window policy"
+                    + " | grep -E 'mSystemUiFlags=|mForceShowSystemBars='"
+                    + " | head -n 4"
+                    + " ; dumpsys window windows"
+                    + " | grep -A 60 -i 'NavigationBar' | head -n 360");
+            if (out == null || out.isEmpty()) return null;
             boolean inNav = false;
+            Boolean winIsVisible = null;
+            Boolean winViewVis = null;
+            boolean winHiddenMark = false;
             boolean seenHidden = false;
+            boolean anyVisible = false;
+            boolean policyHideNav = false;
+            boolean forceShowBars = false;
             for (String line : out.split("\n")) {
                 String t = line.trim();
-                if (t.contains("NavigationBar")
-                        && (t.contains("WindowState")
-                                || t.startsWith("Window #"))) {
-                    inNav = true;
+                int f = t.indexOf("mSystemUiFlags=");
+                if (f >= 0 && !t.contains("mLastSystemUiFlags=")) {
+                    String v = t.substring(f + "mSystemUiFlags=".length())
+                            .trim().split("\\s+")[0];
+                    try {
+                        long flags = v.startsWith("0x")
+                                ? Long.parseLong(v.substring(2), 16)
+                                : Long.parseLong(v);
+                        // SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                        if ((flags & 0x2L) != 0) policyHideNav = true;
+                    } catch (NumberFormatException ignored) {}
                     continue;
                 }
-                if (t.startsWith("Window #")) { inNav = false; continue; }
-                if (!inNav) continue;
-                if (t.contains("isVisible=true")
-                        || t.contains("mViewVisibility=0x0")) {
-                    return Boolean.TRUE;
+                if (t.contains("mForceShowSystemBars=true")) {
+                    // Bars transiently revealed by an edge swipe in
+                    // immersive mode: the user can see the bar, so
+                    // the hide-navigation flag alone must not block.
+                    forceShowBars = true;
+                    continue;
                 }
-                if (t.contains("isVisible=false")
-                        || t.contains("mViewVisibility=0x4")
+                boolean isNavHeader = t.contains("NavigationBar")
+                        && (t.contains("WindowState")
+                                || t.startsWith("Window #"));
+                if (isNavHeader || t.startsWith("Window #")) {
+                    if (inNav) {
+                        Boolean vis = winHiddenMark ? Boolean.FALSE
+                                : winIsVisible != null ? winIsVisible
+                                : winViewVis;
+                        if (Boolean.TRUE.equals(vis)) anyVisible = true;
+                        if (Boolean.FALSE.equals(vis)) seenHidden = true;
+                    }
+                    inNav = isNavHeader;
+                    winIsVisible = null;
+                    winViewVis = null;
+                    winHiddenMark = false;
+                    continue;
+                }
+                if (!inNav) continue;
+                if (t.contains("isVisible=true")) winIsVisible = Boolean.TRUE;
+                else if (t.contains("isVisible=false")) winIsVisible = Boolean.FALSE;
+                if (t.contains("mViewVisibility=0x0")) winViewVis = Boolean.TRUE;
+                else if (t.contains("mViewVisibility=0x4")
                         || t.contains("mViewVisibility=0x8")) {
-                    seenHidden = true;
+                    winViewVis = Boolean.FALSE;
+                }
+                if (t.contains("mLastHidden=true")
+                        || t.contains("mShownAlpha=0.0 ")
+                        || t.contains("mShownAlpha=0 ")
+                        || t.contains(" mAlpha=0.0 ")
+                        || t.contains(" mAlpha=0 ")) {
+                    winHiddenMark = true;
+                }
+                int fr = t.indexOf("mFrame=[");
+                if (fr >= 0) {
+                    // mFrame=[l,t][r,b]: empty when r<=l or b<=t.
+                    String rest = t.substring(fr + 8);
+                    try {
+                        String[] nums = rest.replaceAll("[^0-9,-]", " ")
+                                .trim().split("\\s+");
+                        String[] a = nums[0].split(",");
+                        String[] b = nums[1].split(",");
+                        if (Integer.parseInt(b[0]) <= Integer.parseInt(a[0])
+                                || Integer.parseInt(b[1])
+                                        <= Integer.parseInt(a[1])) {
+                            winHiddenMark = true;
+                        }
+                    } catch (Exception ignored) {}
                 }
             }
+            if (inNav) {
+                Boolean vis = winHiddenMark ? Boolean.FALSE
+                        : winIsVisible != null ? winIsVisible : winViewVis;
+                if (Boolean.TRUE.equals(vis)) anyVisible = true;
+                if (Boolean.FALSE.equals(vis)) seenHidden = true;
+            }
+            if (policyHideNav && !forceShowBars) return Boolean.FALSE;
+            if (anyVisible) return Boolean.TRUE;
             return seenHidden ? Boolean.FALSE : null;
         } catch (Exception e) {
             return null;

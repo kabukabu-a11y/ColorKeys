@@ -453,9 +453,9 @@ final class I18n {
         EN.put("検知帯の奥行き", "Band depth");
         EN.put("検知帯の幅", "Band width");
         EN.put("検知帯の位置ずれ（左右）", "Band offset (left/right)");
-        EN.put("かこって検索はナビバー表示中だけ", "Circle to Search only while nav bar is visible");
-        EN.put("ON（既定）だと全画面（ナビバー非表示）ではナビバーからの", "When ON (default), Circle to Search from the nav bar does not fire in fullscreen (nav bar hidden). ");
-        EN.put("かこって検索が発火しない。電源2回押し等は対象外。", "Power double press etc. are unaffected.");
+        EN.put("全画面ではかこって検索を起動しない", "Don't launch Circle to Search in fullscreen");
+        EN.put("ON（既定）だと全画面（ナビバー非表示）ではジェスチャー長押し／", "When ON (default), gesture long/double press does not launch Circle to Search in fullscreen (nav bar hidden). ");
+        EN.put("2回押しでかこって検索が起動しない。電源2回押し等は対象外。", "Power double press etc. are unaffected.");
         EN.put("ライト ON", "Flashlight ON");
         EN.put("ライト OFF", "Flashlight OFF");
         EN.put("その他", "Other");

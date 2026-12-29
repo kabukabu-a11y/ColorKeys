@@ -17,6 +17,16 @@ The UI is available in Japanese and English (Settings → Language).
 > fully work. Shizuku is required; allowing auto-start and exempting the
 > app from battery optimization in ColorOS settings is recommended.
 
+v0.6.2: "Don't launch Circle to Search in fullscreen" (renamed
+setting, on by default; fullscreen detection now also checks the
+HIDE_NAVIGATION flag and transparent/hidden nav-bar states, while
+an edge-swipe temporary bar show still allows it); HyperOS
+survival (auto-revive after task removal / system kill, manual
+stop stays stopped); connection stability (per-window nav-bar
+visibility, status-bar color timing, broader shell-failure
+detection, restart after connection-mode switch / pairing,
+wireless daemon cleanup). Not yet verified on a real device.
+
 v0.6.1: landscape nav-bar fix (the detection band was on the
 status-bar edge in landscape, so the real nav bar never reacted;
 both landscape directions fixed), Circle to Search visibility check
@@ -340,6 +350,16 @@ ColorOS向けのShizukuアプリ。ナビバー長押し・2回押し、電源�
     アクション同時押し）を先に試し、失敗時に
     `input keyevent --longpress 26` 等へフォールバックする。
     マクロ内・テスト実行（app側）も同じ経路。実機未検証。
+
+- v0.6.2:
+  - 「全画面ではかこって検索を起動しない」（改名・既定ON）。
+    全画面判定にHIDE_NAVIGATIONフラグとバーの透明化・非表示
+    状態を追加。端スワイプでバーを一時表示した直後は止めない。
+  - HyperOS対策：タスク削除／システム終了後に自動復活
+    （手動停止は復活しない）。
+  - 接続まわり安定化：ナビバー可視判定、ステータスバー色の
+    適用タイミング、シェル失敗判定、接続方式切替・ペアリング
+    後の再接続、ワイヤレスデーモンの後始末。実機未確認。
 
 - v0.6.1:
   - 横画面ナビバー修正：検知帯が横画面でステータスバー側の長辺に

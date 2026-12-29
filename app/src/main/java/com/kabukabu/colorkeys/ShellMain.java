@@ -49,27 +49,34 @@ public final class ShellMain {
             LocalServerSocket server = new LocalServerSocket(SOCKET_NAME);
             // One app connection at a time; accept loop so the app can
             // reconnect after a restart without relaunching the daemon.
-            while (true) {
-                LocalSocket socket = server.accept();
-                try {
-                    int peerUid = socket.getPeerCredentials().getUid();
-                    if (peerUid != appUid) {
-                        System.err.println("ShellMain: rejected peer uid "
-                                + peerUid);
-                        continue;
+            boolean destroyed = false;
+            try {
+                while (!destroyed) {
+                    LocalSocket socket = server.accept();
+                    try {
+                        int peerUid = socket.getPeerCredentials().getUid();
+                        if (peerUid != appUid) {
+                            System.err.println("ShellMain: rejected peer uid "
+                                    + peerUid);
+                            continue;
+                        }
+                        destroyed = serve(service, socket);
+                    } catch (Throwable ignored) {
+                    } finally {
+                        try { socket.close(); } catch (Throwable ignored) {}
                     }
-                    serve(service, socket);
-                } catch (Throwable ignored) {
-                } finally {
-                    try { socket.close(); } catch (Throwable ignored) {}
                 }
+            } finally {
+                try { server.close(); } catch (Throwable ignored) {}
             }
+            if (destroyed) System.exit(0);
         } catch (Throwable t) {
             System.err.println("ShellMain failed: " + t);
         }
     }
 
-    private static void serve(KeyService service, LocalSocket socket)
+    /** Returns true if the client requested "destroy" (daemon should exit). */
+    private static boolean serve(KeyService service, LocalSocket socket)
             throws Exception {
         BufferedReader in = new BufferedReader(
                 new InputStreamReader(socket.getInputStream(), "UTF-8"));
@@ -167,7 +174,7 @@ public final class ShellMain {
                         break;
                     case "destroy":
                         service.destroy();
-                        return;
+                        return true;
                     default:
                         break;
                 }
@@ -180,5 +187,6 @@ public final class ShellMain {
         } finally {
             service.setCallback(null);
         }
+        return false;
     }
 }

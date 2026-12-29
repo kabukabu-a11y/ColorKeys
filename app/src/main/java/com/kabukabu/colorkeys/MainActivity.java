@@ -535,7 +535,6 @@ public class MainActivity extends Activity {
         pal = palette();
         lastNight = (getResources().getConfiguration().uiMode
                 & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
-        applySystemBarColors();
 
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
@@ -594,6 +593,7 @@ public class MainActivity extends Activity {
 
         rootContent = content;
         setContentView(root);
+        applySystemBarColors();
         if (!prefs.getBoolean("setupDone", false)) {
             handler.postDelayed(() -> {
                 if (!isFinishing() && !isDestroyed()) showSetupWizard();
@@ -2035,9 +2035,9 @@ public class MainActivity extends Activity {
         navCard.addView(filledButton(I18n.t("バー位置を重ねて調整（特別UI）"),
                 this::showBarAdjustUi));
         navCard.addView(switchRow("ctsNavBarOnly", true,
-                I18n.t("かこって検索はナビバー表示中だけ"),
-                I18n.t("ON（既定）だと全画面（ナビバー非表示）ではナビバーからの")
-                + I18n.t("かこって検索が発火しない。電源2回押し等は対象外。")));
+                I18n.t("全画面ではかこって検索を起動しない"),
+                I18n.t("ON（既定）だと全画面（ナビバー非表示）ではジェスチャー長押し／")
+                + I18n.t("2回押しでかこって検索が起動しない。電源2回押し等は対象外。")));
         page.addView(navCard);
 
         // Haptics & Timing
@@ -2282,14 +2282,14 @@ public class MainActivity extends Activity {
                         + originValueText(fStandby));
                 // Reflect the device, not just our pref: the value
                 // may have been set outside ColorKeys.
-                if (!fMax.startsWith("error")) {
+                if (!isShellFailure(fMax)) {
                     boolean on = "64".equals(fMax);
                     if (originMaxCachedSwitch != null) {
                         originMaxCachedSwitch.setCheckedSilent(on);
                     }
                     prefs.edit().putBoolean("originMaxCached64", on).apply();
                 }
-                if (!fStandby.startsWith("error")) {
+                if (!isShellFailure(fStandby)) {
                     boolean on = "1".equals(fStandby);
                     if (originStandbySwitch != null) {
                         originStandbySwitch.setCheckedSilent(on);
@@ -2300,11 +2300,21 @@ public class MainActivity extends Activity {
         }).start();
     }
 
+    private static boolean isShellFailure(String out) {
+        if (out == null || out.isEmpty()) return false;
+        String low = out.toLowerCase(java.util.Locale.US);
+        return low.startsWith("error")
+                || low.contains("exception")
+                || low.contains("permission denied")
+                || low.contains("not found")
+                || low.contains("unknown command");
+    }
+
     private String originValueText(String v) {
         if (v == null || v.isEmpty() || "null".equals(v)) {
             return I18n.t("未設定（既定）");
         }
-        if (v.startsWith("error")) return I18n.t("取得失敗");
+        if (isShellFailure(v)) return I18n.t("取得失敗");
         return v;
     }
 
@@ -2333,7 +2343,7 @@ public class MainActivity extends Activity {
             handler.post(() -> {
                 originBgBusy = false;
                 if (isFinishing() || isDestroyed()) return;
-                if (fOut.startsWith("error")) {
+                if (isShellFailure(fOut)) {
                     sw.setCheckedSilent(!checked);
                     toast(I18n.t("実行に失敗した: ") + fOut);
                 } else {
@@ -2374,7 +2384,7 @@ public class MainActivity extends Activity {
                         handler.post(() -> {
                             originBgBusy = false;
                             if (isFinishing() || isDestroyed()) return;
-                            toast(fOut.startsWith("error")
+                            toast(isShellFailure(fOut)
                                     ? I18n.t("実行に失敗した: ") + fOut
                                     : okMsg);
                         });
@@ -3072,11 +3082,8 @@ public class MainActivity extends Activity {
                 .setTitle(I18n.t("接続方式"))
                 .setItems(labels, (d, which) -> {
                     prefs.edit().putString("connectionMode", ids[which]).apply();
-                    if (WatchService.running) {
-                        WatchService.send(this, WatchService.ACTION_STOP);
-                        handler.postDelayed(() ->
-                                WatchService.send(this, WatchService.ACTION_START),
-                                800);
+                    if (WatchService.running || WatchService.waiting) {
+                        WatchService.restart(this);
                     }
                     toast(connectionModeLabel(ids[which]));
                     recreate();
@@ -3124,8 +3131,11 @@ public class MainActivity extends Activity {
                                     WirelessAdb.markPaired(this);
                                     prefs.edit().putString(
                                             "connectionMode", "wireless").apply();
+                                    if (WatchService.running || WatchService.waiting) {
+                                        WatchService.restart(this);
+                                    }
                                     toast(I18n.t("ペアリングできた。接続方式をワイヤレスにしたよ"));
-                                    recreate();
+                                    if (!isFinishing() && !isDestroyed()) recreate();
                                 } else {
                                     toast(I18n.t("ペアリングできなかった（コードとポートを確認）"));
                                 }

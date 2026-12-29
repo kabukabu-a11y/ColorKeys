@@ -146,10 +146,10 @@ final class WirelessAdb {
             // argv[0] = our uid; the daemon only accepts peer
             // connections from this uid (TM-001).
             String cmd = "CLASSPATH=" + apk
-                    + " app_process /system/bin "
+                    + " nohup app_process /system/bin "
                     + "com.kabukabu.colorkeys.ShellMain "
                     + android.os.Process.myUid()
-                    + " >/dev/null 2>&1 &";
+                    + " </dev/null >/dev/null 2>&1 &";
             AdbStream stream = m.openStream("shell:" + cmd);
             try { stream.close(); } catch (Throwable ignored) {}
             long deadline = System.currentTimeMillis() + 10000;

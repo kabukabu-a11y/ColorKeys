@@ -2,9 +2,9 @@
 # Manual build (no Gradle / no GitHub): aapt2 + aidl + javac + d8 + zipalign + apksigner.
 set -euo pipefail
 cd "$(dirname "$0")"
-export PATH="$HOME/workspace/tools/jdk/bin:$PATH"
-BT="$HOME/workspace/tools/android-sdk/android-15"
-ANDROID_JAR="$HOME/workspace/gboard-glass/sdk/android-35/android.jar"
+export PATH="${JAVA_HOME:-$HOME/workspace/tools/jdk}/bin:$PATH"
+BT="${ANDROID_BUILD_TOOLS:-$HOME/workspace/tools/android-sdk/android-15}"
+ANDROID_JAR="${ANDROID_JAR:-$HOME/workspace/gboard-glass/sdk/android-35/android.jar}"
 OUT=build
 rm -rf "$OUT"
 mkdir -p "$OUT"/{gen,classes,dex,deps}
@@ -39,7 +39,7 @@ DEPS_CP="$OUT/deps/shizuku-api/classes.jar:$OUT/deps/shizuku-provider/classes.ja
 "$BT/aapt2" link -I "$ANDROID_JAR" \
   --manifest app/src/main/AndroidManifest.xml \
   --java "$OUT/gen" \
-  --version-code 24 --version-name 0.6.1 \
+  --version-code 25 --version-name 0.6.2 \
   -o "$OUT/unsigned.apk" "$OUT/res.zip"
 
 # Regression guard: AAR manifests are NOT merged by this manual build.
@@ -177,6 +177,6 @@ fi
 mkdir -p "$HOME/workspace/your_files"
 "$BT/apksigner" sign --ks "$KS" --ks-key-alias colorkeys \
   --ks-pass "pass:$KS_PASS" --key-pass "pass:$KS_PASS" \
-  --out "$HOME/workspace/your_files/ColorKeys-0.6.1.apk" "$OUT/aligned.apk"
-"$BT/apksigner" verify --print-certs "$HOME/workspace/your_files/ColorKeys-0.6.1.apk" | head -3
-ls -la "$HOME/workspace/your_files/ColorKeys-0.6.1.apk"
+  --out "$HOME/workspace/your_files/ColorKeys-0.6.2.apk" "$OUT/aligned.apk"
+"$BT/apksigner" verify --print-certs "$HOME/workspace/your_files/ColorKeys-0.6.2.apk" | head -3
+ls -la "$HOME/workspace/your_files/ColorKeys-0.6.2.apk"
